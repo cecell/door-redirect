@@ -1,0 +1,4 @@
+build/
+build.ps1
+build-number.txt
+*_SPEC.md

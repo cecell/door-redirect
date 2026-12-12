@@ -1,0 +1,731 @@
+// Unit tests for DoorRedirect's rule files, conditions and CRC (no game needed). Run by ctest, or: build\...\door_tests.exe
+
+#include "Condition.h"
+#include "Crc32.h"
+#include "ExteriorGrid.h"
+#include "PatchFile.h"
+#include "PlannerGuard.h"
+#include "Rules.h"
+
+#include <iostream>
+#include <limits>
+
+namespace
+{
+	int g_failures = 0;
+	int g_checks = 0;
+
+	void Check(bool a_ok, std::string_view a_what)
+	{
+		++g_checks;
+		if (!a_ok) {
+			++g_failures;
+			std::cerr << "FAIL: " << a_what << '\n';
+		}
+	}
+
+	bool EqualsNoCase(std::string_view a, std::string_view b)
+	{
+		return a.size() == b.size() && std::ranges::equal(a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+	}
+
+	// A pretend load order: A.esp and B.esm loaded; C.esp on disk but not loaded; D.esp absent.
+	Condition::Environment Env()
+	{
+		Condition::Environment env;
+		env.loaded = [](std::string_view a_name) { return EqualsNoCase(a_name, "A.esp") || EqualsNoCase(a_name, "B.esm"); };
+		env.crc = [](std::string_view a_name) -> std::optional<std::uint32_t> {
+			if (EqualsNoCase(a_name, "A.esp")) {
+				return 0x1A2B3C4Du;
+			}
+			if (EqualsNoCase(a_name, "C.esp")) {
+				return 0x0000BEEFu;
+			}
+			return std::nullopt;
+		};
+		return env;
+	}
+
+	bool Eval(std::string_view a_text)
+	{
+		const auto e = Condition::Expression::Parse(a_text);
+		return e.ok() && e.Evaluate(Env());
+	}
+
+	bool ParseFails(std::string_view a_text)
+	{
+		return !Condition::Expression::Parse(a_text).ok();
+	}
+}
+
+int main()
+{
+	// --- Exterior destination cells: grid index and worldspace bounds.
+	{
+		Check(ExteriorGrid::Index(0.0f) == 0 && ExteriorGrid::Index(4095.9f) == 0 && ExteriorGrid::Index(4096.0f) == 1, "grid: 0..4095 is cell 0, 4096 is cell 1");
+		Check(ExteriorGrid::Index(-0.5f) == -1 && ExteriorGrid::Index(-4096.0f) == -1 && ExteriorGrid::Index(-4096.5f) == -2, "grid: negative positions round down");
+		Check(ExteriorGrid::Index(22000.0f) == 5 && ExteriorGrid::Index(-49000.0f) == -12, "grid: Riverwood 04 is (5, -12) from its position");
+		Check(!ExteriorGrid::Index(std::numeric_limits<float>::quiet_NaN()) && !ExteriorGrid::Index(std::numeric_limits<float>::infinity()), "grid: NaN and infinity have no cell");
+		Check(!ExteriorGrid::Index(4096.0f * 40000.0f) && !ExteriorGrid::Index(-4096.0f * 40000.0f), "grid: beyond the signed 16-bit index has no cell");
+		Check(ExteriorGrid::Index(4096.0f * 32767.0f) == 32767 && ExteriorGrid::Index(-4096.0f * 32768.0f) == -32768, "grid: the ends of the 16-bit range are fine");
+		// Tamriel in cell indices (-57,-43)..(62,51), as in the plugin.
+		Check(ExteriorGrid::BoundsContain(-57.0f, -43.0f, 62.0f, 51.0f, 5, -12), "bounds: (5,-12) is inside Tamriel (cell indices)");
+		Check(!ExteriorGrid::BoundsContain(-57.0f, -43.0f, 62.0f, 51.0f, 100, 0) && !ExteriorGrid::BoundsContain(-57.0f, -43.0f, 62.0f, 51.0f, 0, -60),
+			"bounds: far outside is out");
+		Check(ExteriorGrid::BoundsContain(-57.0f, -43.0f, 62.0f, 51.0f, 63, 51) && !ExteriorGrid::BoundsContain(-57.0f, -43.0f, 62.0f, 51.0f, 64, 51),
+			"bounds: one cell of slack, no more");
+		// The same box in world units.
+		Check(ExteriorGrid::BoundsContain(-57.0f * 4096.0f, -43.0f * 4096.0f, 62.0f * 4096.0f, 51.0f * 4096.0f, 5, -12), "bounds: (5,-12) is inside Tamriel (world units)");
+		Check(!ExteriorGrid::BoundsContain(-57.0f * 4096.0f, -43.0f * 4096.0f, 62.0f * 4096.0f, 51.0f * 4096.0f, 100, 0), "bounds: far outside is out (world units)");
+		Check(ExteriorGrid::BoundsContain(0.0f, 0.0f, 0.0f, 0.0f, 500, -500), "bounds: an all-zero box means no bounds, so everything");
+		Check(ExteriorGrid::BoundsContain(-3.0f, -3.0f, 3.0f, 3.0f, 0, 0) && !ExteriorGrid::BoundsContain(-3.0f, -3.0f, 3.0f, 3.0f, 5, 0), "bounds: a small interior-style world");
+		Check(ExteriorGrid::BoundsContain(std::numeric_limits<float>::quiet_NaN(), 0.0f, 1.0f, 1.0f, 9, 9), "bounds: a NaN box is treated as no bounds");
+	}
+
+	// --- CRC-32: the standard check value, and the same answer in pieces.
+	Check(Crc32::Update(0, "123456789", 9) == 0xCBF43926u, "CRC-32 of 123456789 is CBF43926");
+	Check(Crc32::Update(0, "", 0) == 0u, "CRC-32 of nothing is 0");
+	{
+		std::string text(1000, 'x');
+		for (std::size_t i = 0; i < text.size(); ++i) {
+			text[i] = static_cast<char>(i * 7 + 3);
+		}
+		const auto whole = Crc32::Update(0, text.data(), text.size());
+		const auto parts = Crc32::Update(Crc32::Update(0, text.data(), 333), text.data() + 333, text.size() - 333);
+		Check(whole == parts, "CRC-32 in two pieces equals the whole");
+		const auto path = std::filesystem::temp_directory_path() / "door_tests_crc.bin";
+		{
+			std::ofstream out(path, std::ios::binary);
+			out.write(text.data(), static_cast<std::streamsize>(text.size()));
+		}
+		Check(Crc32::OfFile(path) == whole, "CRC-32 of a file equals the CRC of its bytes");
+		std::filesystem::remove(path);
+		Check(!Crc32::OfFile(path), "CRC-32 of a missing file is nothing");
+	}
+
+	// --- Conditions.
+	Check(Eval(""), "empty condition is true");
+	Check(Eval("   "), "blank condition is true");
+	Check(Eval("true"), "true");
+	Check(!Eval("false"), "false");
+	Check(Eval("loaded(\"A.esp\")"), "loaded A");
+	Check(Eval("loaded(\"a.ESP\")"), "plugin names ignore case");
+	Check(!Eval("loaded(\"C.esp\")"), "C is not loaded");
+	Check(Eval("!loaded(\"C.esp\")"), "!loaded C");
+	Check(Eval("loaded(\"A.esp\") && !loaded(\"C.esp\")"), "A loaded and C not");
+	Check(!Eval("loaded(\"A.esp\") && loaded(\"C.esp\")"), "A and C");
+	Check(Eval("loaded(\"C.esp\") || loaded(\"B.esm\")"), "C or B");
+	Check(!Eval("loaded(\"C.esp\") || loaded(\"D.esp\")"), "C or D");
+	Check(Eval("loaded(\"C.esp\") && loaded(\"D.esp\") || loaded(\"A.esp\")"), "&& binds tighter than || (true case)");
+	Check(!Eval("loaded(\"C.esp\") && (loaded(\"D.esp\") || loaded(\"A.esp\"))"), "parentheses change the grouping");
+	Check(Eval("!(loaded(\"C.esp\") || loaded(\"D.esp\"))"), "! over a group");
+	Check(Eval("!!loaded(\"A.esp\")"), "double !");
+	Check(Eval("crc(\"A.esp\") == 0x1A2B3C4D"), "crc ==, 0x and upper case");
+	Check(Eval("crc(\"A.esp\") == 1a2b3c4d"), "crc ==, no 0x, lower case");
+	Check(!Eval("crc(\"A.esp\") == 0x1A2B3C4E"), "crc == wrong value");
+	Check(Eval("crc(\"A.esp\") != 0x1A2B3C4E"), "crc != other value");
+	Check(Eval("crc(\"C.esp\") == BEEF"), "crc with fewer than 8 digits");
+	Check(!Eval("crc(\"D.esp\") == 0"), "crc of a missing file is never equal");
+	Check(Eval("crc(\"D.esp\") != 0"), "crc of a missing file is always unequal");
+	Check(Eval("  loaded( \"A.esp\" )&&crc(\"A.esp\")==0x1A2B3C4D  "), "spacing is free");
+	Check(Eval("loaded(\"Open Cities Skyrim.esp\") || true"), "plugin names may contain spaces");
+	{
+		const auto e = Condition::Expression::Parse("crc(\"A.esp\") == 1 && (crc(\"C.esp\") != 2 || loaded(\"X.esp\"))");
+		const auto names = e.CrcPlugins();
+		Check(names.size() == 2 && names[0] == "A.esp" && names[1] == "C.esp", "CrcPlugins lists the crc() plugins");
+	}
+	for (const auto text : { "loaded"sv, "loaded(A.esp)"sv, "loaded(\"A.esp\""sv, "loaded(\"\")"sv, "loaded(\"A.esp\") &&"sv,
+			 "&& loaded(\"A.esp\")"sv, "loaded(\"A.esp\") & loaded(\"B.esm\")"sv, "loaded(\"A.esp\") | loaded(\"B.esm\")"sv,
+			 "(loaded(\"A.esp\")"sv, "loaded(\"A.esp\"))"sv, "crc(\"A.esp\")"sv, "crc(\"A.esp\") == "sv, "crc(\"A.esp\") == 123456789"sv,
+			 "crc(\"A.esp\") == 0xZZ"sv, "crc(\"A.esp\") = 1"sv, "trueish"sv, "loadedx(\"A.esp\")"sv, "exists(\"A.esp\")"sv, "!"sv }) {
+		Check(ParseFails(text), std::format("'{}' is a syntax error", text));
+	}
+	Check(!Condition::Expression::Parse("loaded(\"A.esp\") &&").Evaluate(Env()), "a broken expression evaluates false");
+	Check(Condition::Expression::Parse("loaded(\"A.esp\") && ").error().find("character") != std::string::npos, "errors say where");
+
+	// --- Form references.
+	{
+		const auto r = Rules::ParseFormRef("0x0001A2B3|Skyrim.esm", false);
+		Check(r && r->localId == 0x01A2B3 && r->plugin == "Skyrim.esm", "formid|plugin");
+		const auto full = Rules::ParseFormRef("0x0501A2B3|Some Mod.esp", false);
+		Check(full && full->localId == 0x01A2B3, "load-order byte dropped");
+		Check(Rules::ParseFormRef(" 3C | Skyrim.esm ", false).has_value(), "spaces and short IDs");
+		Check(!Rules::ParseFormRef("0x1A2B3|Skyrim", false), "plugin needs an extension");
+		Check(!Rules::ParseFormRef("XYZ|Skyrim.esm", false), "bad hex");
+		Check(!Rules::ParseFormRef("WhiterunBanneredMare", false), "editor ID refused for doors");
+		const auto edid = Rules::ParseFormRef("WhiterunBanneredMare", true);
+		Check(edid && edid->editorId == "WhiterunBanneredMare", "editor ID allowed for cells");
+		Check(!Rules::ParseFormRef("Whiterun Bannered Mare", true), "editor IDs have no spaces");
+	}
+
+	// --- Rule files.
+	{
+		const auto result = Rules::ParseFile(R"json({
+			// a comment
+			"rules": [
+				{
+					"name": "inn back door",
+					"door": "0x0001A2B3|Skyrim.esm",
+					"when": "loaded(\"A.esp\") && !loaded(\"C.esp\")",
+					"doorPosition": [100, -200.5, 64],
+					"tolerance": 3,
+					"minZ": -10000,
+					"who": "player",
+					"to": { "cell": "WhiterunBanneredMare", "position": [1, 2, 3], "angle": 90, "placement": "safe" }
+				},
+				{
+					"door": "1A2B4|Skyrim.esm",
+					"to": { "world": "0x3C|Skyrim.esm", "position": [10, 20, 30] }
+				}
+			]
+		})json",
+			"test.json");
+		Check(result.errors.empty(), "valid file has no errors");
+		Check(result.rules.size() == 2, "two rules");
+		if (result.rules.size() == 2) {
+			const auto& a = result.rules[0];
+			Check(a.name == "inn back door" && a.index == 1 && a.file == "test.json", "rule label parts");
+			Check(a.when.ok() && a.when.Evaluate(Env()), "rule condition parsed");
+			Check(a.doorPosition && (*a.doorPosition)[1] == -200.5f && a.tolerance == 3.0f && a.minZ == -10000.0f, "door checks");
+			Check(a.who == Rules::Who::kPlayer && a.placement == Rules::Placement::kSafe, "who and placement");
+			Check(a.cell && a.cell->editorId == "WhiterunBanneredMare" && !a.world, "interior destination");
+			Check(a.angleDegrees == 90.0f && a.position[2] == 3.0f, "angle and position");
+			const auto& b = result.rules[1];
+			Check(b.world && b.world->localId == 0x3C && !b.cell, "exterior destination");
+			Check(b.tolerance == 2.0f && b.minZ == -30000.0f && !b.doorPosition, "defaults: tolerance 2, minZ -30000, no door position");
+			Check(b.placement == Rules::Placement::kNavmesh && b.who == Rules::Who::kAll && !b.angleDegrees, "defaults: navmesh, all, no angle");
+			Check(b.Label() == "test.json rule 2" && a.Label() == "test.json rule 1 (inn back door)", "labels");
+		}
+	}
+	{
+		const auto result = Rules::ParseFile(R"json({ "rules": [
+			{ "door": "0x1|Skyrim.esm", "to": { "cell": "X", "world": "Y", "position": [0,0,0] } },
+			{ "door": "Foo", "to": { "cell": "X", "position": [0,0,0] } },
+			{ "door": "0x1|Skyrim.esm", "when": "loaded(", "to": { "cell": "X", "position": [0,0,0] } },
+			{ "door": "0x1|Skyrim.esm", "to": { "cell": "X", "position": [0,0] } },
+			{ "door": "0x1|Skyrim.esm", "to": { "cell": "X", "position": [0,0,0], "placement": "teleport" } },
+			{ "door": "0x1|Skyrim.esm", "doorPos": [0,0,0], "to": { "cell": "X", "position": [0,0,0] } },
+			{ "door": "0x1|Skyrim.esm" },
+			{ "door": "0x1|Skyrim.esm", "tolerance": -1, "to": { "cell": "X", "position": [0,0,0] } },
+			{ "door": "0x1|Skyrim.esm", "to": { "cell": "X", "position": [0,0,0] }, "who": "everyone" },
+			{ "door": "0x1|Skyrim.esm", "to": { "cell": "X", "position": [0,0,0] } }
+		] })json",
+			"bad.json");
+		Check(result.rules.size() == 1 && result.rules[0].index == 10, "only the last rule is valid");
+		Check(result.errors.size() >= 9, std::format("each bad rule reports ({} errors)", result.errors.size()));
+		const auto mentions = [&](std::string_view a_text) {
+			return std::ranges::any_of(result.errors, [&](const std::string& e) { return e.find(a_text) != std::string::npos; });
+		};
+		Check(mentions("not both"), "cell and world together refused");
+		Check(mentions("\"door\" must be"), "bad door refused");
+		Check(mentions("\"when\""), "bad condition refused");
+		Check(mentions("unknown key \"doorPos\""), "misspelled key reported");
+		Check(mentions("missing \"to\""), "missing destination reported");
+		Check(mentions("bad.json rule 3"), "errors name the file and rule");
+	}
+	Check(!Rules::ParseFile("{ nope", "x.json").errors.empty(), "invalid JSON reported");
+	Check(!Rules::ParseFile("[]", "x.json").errors.empty(), "wrong top level reported");
+
+	// --- The rule files shipped in config\DoorRedirect must parse cleanly.
+	{
+		std::size_t files = 0;
+		for (const auto& entry : std::filesystem::directory_iterator(DOOR_CONFIG_DIR)) {
+			if (entry.path().extension() != ".json") {
+				continue;
+			}
+			++files;
+			std::ifstream     in(entry.path(), std::ios::binary);
+			const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			const auto        result = Rules::ParseFile(text, entry.path().filename().string());
+			for (const auto& error : result.errors) {
+				std::cerr << error << '\n';
+			}
+			Check(result.errors.empty() && !result.rules.empty(), std::format("{} parses without errors", entry.path().filename().string()));
+		}
+		Check(files > 0, "config\\DoorRedirect has rule files");
+	}
+
+	// --- Patch files (_DOOR.ini)
+	{
+		const auto parse = [](std::string_view a_text) { return PatchFile::Parse(a_text, "t_DOOR.ini"); };
+		const auto whenOk = [](const Rules::Rule& a_rule) { return a_rule.when.ok() && a_rule.when.Evaluate(Env()); };
+
+		// A full entry, as the game writes it.
+		auto r = parse("Door = 0x16072~Skyrim.esm|23545.00|-44728.00|-74.30|0x9712~Skyrim.esm|90.00|-5.00|navmesh\n");
+		Check(r.errors.empty() && r.rules.size() == 1, "full INI entry parses");
+		if (r.rules.size() == 1) {
+			const auto& e = r.rules[0];
+			Check(e.ini && e.index == 1 && e.file == "t_DOOR.ini", "INI entry knows its file and line");
+			Check(e.door.localId == 0x16072 && e.door.plugin == "Skyrim.esm" && !e.door.IsEditorId(), "door form and plugin");
+			Check(e.position[0] == 23545.0f && e.position[1] == -44728.0f && std::abs(e.position[2] + 74.3f) < 1e-3f, "position");
+			Check(e.cell && e.cell->localId == 0x9712 && e.cell->plugin == "Skyrim.esm" && e.cellMayBeExterior, "destination cell");
+			Check(e.angleDegrees && *e.angleDegrees == 90.0f && !e.compassDegrees, "numeric angle");
+			Check(e.tiltDegrees == -5.0f, "tilt");
+			Check(e.placement == Rules::Placement::kNavmesh && e.who == Rules::Who::kAll, "placement navmesh, who all");
+			Check(e.whenText.empty() && whenOk(e), "no condition = always");
+			Check(e.Label() == "t_DOOR.ini line 1", "INI label names the line");
+		}
+
+		// A destination naming a worldspace parses like a cell (the parser can't tell the form types apart; Game resolves cell first, then worldspace).
+		r = parse("Door = 0x13419~Skyrim.esm|21933.84|-45633.19|-118.67|0x3C~Skyrim.esm|326.14|1.46|navmesh\n"
+		          "Door = 0x13419~Skyrim.esm|1|2|3|edid:Tamriel~Skyrim.esm\n"
+		          "Door = 0x133E9~Skyrim.esm|23259.79|-44484.37|-8.19|0x9712~Skyrim.esm|312.41|4.14|navmesh\n");
+		Check(r.errors.empty() && r.rules.size() == 3, "worldspace and exterior-cell destinations parse");
+		if (r.rules.size() == 3) {
+			Check(r.rules[0].cell && !r.rules[0].cell->IsEditorId() && r.rules[0].cell->localId == 0x3C && r.rules[0].cell->plugin == "Skyrim.esm" &&
+				r.rules[0].cellMayBeExterior && !r.rules[0].world, "worldspace token 0x3C~Skyrim.esm");
+			Check(r.rules[1].cell && r.rules[1].cell->IsEditorId() && r.rules[1].cell->editorId == "Tamriel" && r.rules[1].cell->plugin == "Skyrim.esm" &&
+				r.rules[1].cellMayBeExterior, "worldspace token edid:Tamriel~Skyrim.esm");
+			Check(r.rules[2].cell && r.rules[2].cell->localId == 0x9712, "an exterior cell token still parses");
+		}
+		r = parse("Door = 0x1~A.esp|1|2|3|Tamriel\n");
+		Check(r.errors.size() == 1 && r.errors[0].find("worldspace") != std::string::npos, "a destination without ~plugin is refused");
+
+		// The formatted entry round-trips with a worldspace token.
+		r = parse(PatchFile::FormatEntry({ "0x13419~Skyrim.esm", "0x3C~Skyrim.esm", 1.0, 2.0, 3.0, 4.0, 5.0, "navmesh" }) + "\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].cell && r.rules[0].cell->localId == 0x3C, "FormatEntry with a worldspace token parses back");
+
+		// Defaults and empty optional fields.
+		r = parse("Door = 0x1~A.esp|1|2|3|0x2~A.esp\nDoor = 0x1~A.esp|1|2|3|0x2~A.esp|||exact\nDoor = 0x1~A.esp|1|2|3|0x2~A.esp|45|\n");
+		Check(r.errors.empty() && r.rules.size() == 3, "optional fields may be left out or empty");
+		if (r.rules.size() == 3) {
+			Check(!r.rules[0].angleDegrees && !r.rules[0].compassDegrees && r.rules[0].tiltDegrees == 0.0f && r.rules[0].placement == Rules::Placement::kNavmesh,
+				"defaults: angle 0, tilt 0, navmesh");
+			Check(!r.rules[1].angleDegrees && r.rules[1].placement == Rules::Placement::kExact && r.rules[1].index == 2, "empty angle and tilt, placement exact");
+			Check(r.rules[2].angleDegrees && *r.rules[2].angleDegrees == 45.0f && r.rules[2].tiltDegrees == 0.0f, "trailing empty tilt");
+		}
+
+		// Comments, blank lines, case, whitespace, CRLF, BOM.
+		r = parse("\xEF\xBB\xBF; a comment\r\n\r\n   ; indented comment\r\n  dOOr  =  0x1 ~ A.esp | 1 | 2 | 3 | 0x2 ~ A.esp | SW | -10 | SAFE \r\n");
+		Check(r.errors.empty() && r.rules.size() == 1, "comments, blanks, case and spaces are tolerated");
+		if (r.rules.size() == 1) {
+			Check(r.rules[0].index == 4 && r.rules[0].compassDegrees && *r.rules[0].compassDegrees == 225.0f && r.rules[0].placement == Rules::Placement::kSafe,
+				"line number counts comments; compass SW = 225; placement case-insensitive");
+		}
+
+		// Compass letters.
+		Check(PatchFile::ParseCompass("N") == 0.0f && PatchFile::ParseCompass("e") == 90.0f && PatchFile::ParseCompass("Se") == 135.0f &&
+				  PatchFile::ParseCompass("S") == 180.0f && PatchFile::ParseCompass("w") == 270.0f && PatchFile::ParseCompass("nw") == 315.0f &&
+				  PatchFile::ParseCompass("NE") == 45.0f,
+			"compass letters");
+		Check(!PatchFile::ParseCompass("X") && !PatchFile::ParseCompass("NNE") && !PatchFile::ParseCompass("90"), "not a compass letter");
+
+		// Editor ID forms.
+		r = parse("Door = edid:MyDoorRef_01~A.esp|1|2|3|edid:WhiterunBanneredMare~Skyrim.esm\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].door.IsEditorId() && r.rules[0].door.editorId == "MyDoorRef_01" &&
+				  r.rules[0].door.plugin == "A.esp" && r.rules[0].cell && r.rules[0].cell->editorId == "WhiterunBanneredMare" && r.rules[0].cell->plugin == "Skyrim.esm",
+			"edid: forms carry their plugin");
+		Check(r.rules.size() == 1 && r.rules[0].door.Describe() == "edid:MyDoorRef_01~A.esp", "edid form describes itself");
+
+		// Ready-made ESL ids are plugin-relative; a load-order byte is dropped.
+		r = parse("Door = 0xFE000ABC~A.esl|1|2|3|0x0A000002~A.esp\n");
+		Check(r.rules.size() == 1 && r.rules[0].door.localId == 0x000ABC && r.rules[0].cell->localId == 2, "load-order byte ignored");
+
+		// Door-Conditional with braces, several lines, conditions.
+		r = parse("Door-Conditional = {\n"
+				  "    NOT:C.esp|\n"
+				  "    IS:A.esp|\n"
+				  "    ; a comment inside\n"
+				  "    NOT-CRC:0000BEEF~A.esp|\n"
+				  "    IS-CRC:0x1a2b3c4d~A.esp|\n"
+				  "    0x5~B.esm|10|20|30|0x6~B.esm|N|0|ground\n"
+				  "}\n"
+				  "Door = 0x7~B.esm|1|2|3|0x8~B.esm\n");
+		Check(r.errors.empty() && r.rules.size() == 2, "braced multi-line entry, then a plain one");
+		if (r.rules.size() == 2) {
+			const auto& e = r.rules[0];
+			Check(e.index == 1 && e.door.localId == 5 && e.position[2] == 30.0f && e.placement == Rules::Placement::kGround && e.compassDegrees && *e.compassDegrees == 0.0f,
+				"entry inside braces");
+			Check(whenOk(e), "NOT:C IS:A NOT-CRC:BEEF~A IS-CRC:1A2B3C4D~A hold in the test load order");
+			Check(r.rules[1].index == 9, "the next entry's line number counts the brace lines");
+		}
+		const auto cond = [&](std::string_view a_conditions) {
+			const auto parsed = parse(std::format("Door-Conditional = {{ {}|0x5~B.esm|1|2|3|0x6~B.esm }}", a_conditions));
+			return parsed.rules.size() == 1 && whenOk(parsed.rules[0]);
+		};
+		Check(cond("IS:A.esp") && cond("is:a.ESP") && !cond("IS:C.esp") && !cond("IS:D.esp"), "IS: is true only when loaded");
+		Check(cond("NOT:C.esp") && cond("NOT:D.esp") && !cond("NOT:A.esp"), "NOT: is true only when not loaded");
+		Check(cond("IS-CRC:1A2B3C4D~A.esp") && !cond("IS-CRC:00000001~A.esp") && !cond("IS-CRC:0000BEEF~C.esp") && !cond("IS-CRC:1~D.esp"),
+			"IS-CRC: loaded and the CRC matches (a file that is not loaded fails)");
+		Check(!cond("NOT-CRC:1A2B3C4D~A.esp") && cond("NOT-CRC:00000001~A.esp") && cond("NOT-CRC:0000BEEF~C.esp") && cond("NOT-CRC:1~D.esp"),
+			"NOT-CRC: the opposite, also true for a plugin that is not loaded");
+		Check(!cond("IS:A.esp|NOT:B.esm") && cond("IS:A.esp|IS:B.esm") && !cond("IS:A.esp|IS:C.esp"), "conditions are ANDed");
+		Check(cond("IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp"), "exactly 10 conditions are fine");
+		r = parse("Door-Conditional = IS:A.esp|0x5~B.esm|1|2|3|0x6~B.esm\nDoor = { 0x5~B.esm|1|2|3|0x6~B.esm }\nDoor-Conditional = 0x5~B.esm|1|2|3|0x6~B.esm\n");
+		Check(r.errors.empty() && r.rules.size() == 3 && r.rules[0].whenText == "loaded(\"A.esp\")" && r.rules[1].whenText.empty(),
+			"braces are optional on one line, and plain Door = { } works; conditions translate to a Condition expression");
+		r = parse("Door-Conditional = { IS:A.esp|NOT-CRC:ab~B.esm|0x5~B.esm|1|2|3|0x6~B.esm }");
+		Check(r.rules.size() == 1 && r.rules[0].whenText == "loaded(\"A.esp\") && !(loaded(\"B.esm\") && crc(\"B.esm\") == 0xAB)", "translated condition text");
+		r = parse("Door-Conditional = { IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|IS:A.esp|0x5~B.esm|1|2|3|0x6~B.esm }");
+		Check(r.rules.empty() && r.errors.size() == 1 && r.errors[0].find("too many conditions (11, at most 10)") != std::string::npos, "11 conditions is an error");
+
+		// Errors: each names the file and line; the good entries around them survive.
+		r = parse("Door = 0x1~A.esp|x|2|3|0x2~A.esp\n"            // 1 bad number
+				  "Door = 0x1~A.esp|1|2|3|0x2~A.esp|Q\n"           // 2 bad angle
+				  "Door = 0x1~A.esp|1|2|3|0x2~A.esp|0|up\n"        // 3 bad tilt
+				  "Door = 0x1~A.esp|1|2|3|0x2~A.esp|0|0|fly\n"     // 4 bad placement
+				  "Door = 0x1~A.esp|1|2|3\n"                       // 5 too few fields
+				  "Door = 0x1~A.esp|1|2|3|0x2~A.esp|0|0|exact|x\n"  // 6 too many
+				  "Door = 0x1|1|2|3|0x2~A.esp\n"                   // 7 no plugin
+				  "Door = 0x1~A.txt|1|2|3|0x2~A.esp\n"             // 8 not a plugin
+				  "Door = zz~A.esp|1|2|3|0x2~A.esp\n"              // 9 bad hex
+				  "Door = 0x1~A.esp|1|2|3|edid:bad name~A.esp\n"   // 10 bad edid
+				  "Doorway = 0x1~A.esp|1|2|3|0x2~A.esp\n"          // 11 unknown key
+				  "just some text\n"                               // 12 no '='
+				  "Door-Conditional = { 0x1~A.esp|1|2|3|0x2~A.esp\n"  // 13 never closed ...
+				  "Door = 0x1~A.esp|1|2|3|0x2~A.esp\n");
+		Check(r.rules.empty() && r.errors.size() == 13, std::format("bad entries are all reported ({} of 13)", r.errors.size()));
+		const auto errorMentions = [&](std::string_view a_text) {
+			return std::ranges::any_of(r.errors, [&](const std::string& e) { return e.find(a_text) != std::string::npos; });
+		};
+		Check(errorMentions("t_DOOR.ini line 1: x must be a number") && errorMentions("line 2: angle must be") && errorMentions("line 3: tilt must be") &&
+				  errorMentions("line 4: placement must be") && errorMentions("line 5: expected") && errorMentions("line 7: door must be") && errorMentions("line 11: unknown key 'Doorway'") &&
+				  errorMentions("line 12: expected 'Door = ") && errorMentions("line 13: '{' without a closing '}'"),
+			"errors name file, line and reason");
+		r = parse("Door = 0x1~A.esp|1|2|3|0x2~A.esp\nDoor = bad\nDoor = 0x3~A.esp|1|2|3|0x4~A.esp\n");
+		Check(r.rules.size() == 2 && r.errors.size() == 1 && r.rules[1].index == 3, "a bad entry doesn't stop the next ones");
+		r = parse("Door-Conditional = { IS:A.txt|0x5~B.esm|1|2|3|0x6~B.esm }\nDoor-Conditional = { NOT-CRC:xyz~A.esp|0x5~B.esm|1|2|3|0x6~B.esm }\n"
+				  "Door-Conditional = { IS-CRC:12|0x5~B.esm|1|2|3|0x6~B.esm }\nDoor = { 0x5~B.esm|1|2|3|0x6~B.esm } junk\n");
+		Check(r.rules.empty() && r.errors.size() == 4, "bad conditions and text after '}' are errors");
+		Check(parse("").rules.empty() && parse("; only comments\n\n").errors.empty(), "empty file");
+
+		// What the game writes parses back to the same thing.
+		const PatchFile::EntryFields fields{ "0x16072~Skyrim.esm", "0x9712~Skyrim.esm", 23545.0, -44728.0, -74.3, 90.0, -5.0, "navmesh" };
+		const auto line = PatchFile::FormatEntry(fields);
+		Check(line == "Door = 0x16072~Skyrim.esm|23545.00|-44728.00|-74.30|0x9712~Skyrim.esm|90.00|-5.00|navmesh", "FormatEntry matches the spec's example");
+		r = parse(line);
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].door.localId == 0x16072 && r.rules[0].tiltDegrees == -5.0f && r.rules[0].cell->localId == 0x9712,
+			"a written entry parses back");
+		Check(PatchFile::Fixed2(-0.001) == "0.00" && PatchFile::Fixed2(1.005) != "" && PatchFile::Fixed2(12.3456) == "12.35" && PatchFile::Hex(0xAB12) == "0xAB12" &&
+				  PatchFile::Hex(0) == "0x0",
+			"number and hex formatting");
+
+		// Appending to a file.
+		auto appended = PatchFile::Append("", "", line);
+		Check(appended.content == line + "\n" && appended.entryLine == 1, "append to an empty file");
+		appended = PatchFile::Append("; header\nDoor = x", "my note", line);
+		Check(appended.content == "; header\nDoor = x\n; my note\n" + line + "\n" && appended.entryLine == 4, "a missing final newline is added; the note line counts");
+		appended = PatchFile::Append("a\nb\n", "  ", line);
+		Check(appended.content == "a\nb\n" + line + "\n" && appended.entryLine == 3, "no note, no note line");
+		appended = PatchFile::Append("a\n", "two\nlines", line);
+		Check(appended.content == "a\n; two lines\n" + line + "\n" && appended.entryLine == 3, "a note stays on one line");
+
+		// Patch names.
+		Check(PatchFile::NormalizeName("MyPatch") == "MyPatch" && PatchFile::NormalizeName("MyPatch_DOOR.ini") == "MyPatch" &&
+				  PatchFile::NormalizeName("  My Patch_door.INI ") == "My Patch" && PatchFile::NormalizeName("a.b") == "a.b",
+			"patch names: suffix stripped, spaces kept");
+		Check(!PatchFile::NormalizeName("") && !PatchFile::NormalizeName("_DOOR.ini") && !PatchFile::NormalizeName("a/b") && !PatchFile::NormalizeName("a\\b") &&
+				  !PatchFile::NormalizeName("a:b") && !PatchFile::NormalizeName("a*") && !PatchFile::NormalizeName("a?") && !PatchFile::NormalizeName("a\"b") &&
+				  !PatchFile::NormalizeName("a<b") && !PatchFile::NormalizeName("a|b") && !PatchFile::NormalizeName("name.") && !PatchFile::NormalizeName("CON") &&
+				  !PatchFile::NormalizeName("nul.txt") && !PatchFile::NormalizeName(std::string(101, 'a')) && !PatchFile::NormalizeName("a\tb"),
+			"invalid patch names");
+		Check(PatchFile::ParseListNumber("--3--") == 3 && PatchFile::ParseListNumber("--21--") == 21 && !PatchFile::ParseListNumber("--x--") &&
+				  !PatchFile::ParseListNumber("--3") && !PatchFile::ParseListNumber("3") && !PatchFile::ParseListNumber("----"),
+			"--n-- list numbers");
+
+		// Paging.
+		std::vector<std::string> names;
+		for (int i = 0; i < 45; ++i) {
+			names.push_back(std::format("p{:02}", i));
+		}
+		auto page = PatchFile::MakePage(names, 1);
+		Check(page.pages == 3 && page.page == 1 && page.firstNumber == 1 && page.names.size() == 20 && page.names[0] == "p00", "page 1 of 3");
+		page = PatchFile::MakePage(names, 2);
+		Check(page.firstNumber == 21 && page.names.size() == 20 && page.names[0] == "p20", "page 2 numbers continue at 21");
+		page = PatchFile::MakePage(names, 9);
+		Check(page.page == 3 && page.firstNumber == 41 && page.names.size() == 5, "a page past the end is the last page");
+		Check(PatchFile::MakePage({}, 1).pages == 1 && PatchFile::MakePage({}, 1).names.empty(), "no names is one empty page");
+		Check(PatchFile::ResolvePage("", 0, 3) == 1 && PatchFile::ResolvePage("", 2, 3) == 2 && PatchFile::ResolvePage("next", 0, 3) == 1 &&
+				  PatchFile::ResolvePage("next", 1, 3) == 2 && PatchFile::ResolvePage("next", 3, 3) == 3 && PatchFile::ResolvePage("prev", 2, 3) == 1 &&
+				  PatchFile::ResolvePage("prev", 1, 3) == 1 && PatchFile::ResolvePage("3", 1, 3) == 3 && PatchFile::ResolvePage("99", 1, 3) == 3 &&
+				  PatchFile::ResolvePage("0", 1, 3) == 1 && !PatchFile::ResolvePage("last", 1, 3),
+			"page arguments: next and prev stay in range");
+		std::vector<std::string> unsorted{ "beta", "Alpha", "alpha2", "Gamma" };
+		PatchFile::SortNames(unsorted);
+		Check(unsorted == std::vector<std::string>({ "Alpha", "alpha2", "beta", "Gamma" }), "patch names sort without regard to case");
+	}
+
+	// --- Sort order, entry counting, nearby destinations (0.2.5 additions)
+	{
+		std::vector<std::string> names{ "A", "5", "44", "2", "11", "1", "_", "a1", "_b", "B", "__", "a" };
+		PatchFile::SortNames(names);
+		Check(names == std::vector<std::string>({ "_", "__", "_b", "1", "11", "2", "44", "5", "a", "A", "a1", "B" }) ||
+				  names == std::vector<std::string>({ "_", "__", "_b", "1", "11", "2", "44", "5", "A", "a", "a1", "B" }),
+			"sort: _ before digits, digits character by character (1 11 2 44 5), then letters without case");
+		Check(PatchFile::Less("_", "1") && PatchFile::Less("1", "11") && PatchFile::Less("11", "2") && PatchFile::Less("2", "44") &&
+				  PatchFile::Less("44", "5") && PatchFile::Less("5", "A") && !PatchFile::Less("A", "5") && !PatchFile::Less("a", "A") && !PatchFile::Less("A", "a"),
+			"Less: the spec's example order, case-insensitive");
+		Check(PatchFile::Less("_Patch", "0Patch") && PatchFile::Less("_zzz", "aaa") && PatchFile::Less("10", "9") && PatchFile::Less("a_b", "ab") == (0x2F < 'b'),
+			"Less: '_' sorts as 0x2F, numbers are not 'natural'");
+
+		const auto ref = PatchFile::ParseFormRef("edid:Foo~A.esp");
+		Check(ref && ref->editorId == "Foo" && ref->plugin == "A.esp" && !PatchFile::ParseFormRef("0x1|A.esp") && PatchFile::ParseFormRef("0x12~B.esm")->localId == 0x12,
+			"ParseFormRef: door argument forms");
+
+		const auto parsed = PatchFile::Parse("Door = 0x1~A.esp|0|0|0|0x9~A.esp\n"
+											"Door-Conditional = { IS:A.esp|0x1~A.esp|10|0|0|0x9~A.esp }\n"
+											"Door = 0x2~A.esp|20|0|0|0x9~A.esp\n"
+											"Door = 0x1~A.esp|200|0|0|0x9~A.esp\n"
+											"Door = 0x1~A.esp|0|0|0|0x8~A.esp\n"
+											"Door = 0x1~A.esp|300|0|0|0x9~A.esp\n"
+											"Door = 0x1~A.esp|301|0|0|0x9~A.esp\n"
+											"Door = edid:MyDoor~A.esp|5|0|0|0x9~A.esp\n",
+			"p_DOOR.ini");
+		Check(parsed.rules.size() == 8, "eight entries parsed");
+		const auto sameDoor = [](const Rules::Rule& r) { return r.door.localId == 1 && r.door.plugin == "A.esp" && !r.door.IsEditorId(); };
+		Check(PatchFile::CountMatching(parsed.rules, sameDoor) == 6, "entries per door count plain and conditional ones (6 for door 0x1)");
+		Check(PatchFile::CountMatching(parsed.rules, [](const Rules::Rule& r) { return r.door.IsEditorId(); }) == 1, "an edid: door is its own match until the game resolves it");
+		Check(PatchFile::CountMatching({}, sameDoor) == 0, "no entries");
+
+		const auto sameDoorAndCell = [&](const Rules::Rule& r) { return sameDoor(r) && r.cell && r.cell->localId == 9; };
+		auto       hits = PatchFile::Nearby("p", parsed.rules, sameDoorAndCell, { 0.0f, 100.0f, 0.0f });
+		// plain, door 1, cell 9: line 1 (distance 100), line 4 (x=200: 223.6), line 6 (x=300: 316 > 300: out). Line 2 is conditional.
+		PatchFile::SortNearest(hits);
+		Check(hits.size() == 2 && hits[0].line == 1 && hits[1].line == 4 && hits[0].patch == "p", "nearby: plain, same door and cell, within 300");
+		Check(hits.size() == 2 && std::abs(hits[0].distance - 100.0f) < 1e-3f && std::abs(hits[1].distance - std::sqrt(200.0f * 200.0f + 100.0f * 100.0f)) < 1e-2f,
+			"nearby: 3D distances");
+		hits = PatchFile::Nearby("p", parsed.rules, sameDoorAndCell, { 0.0f, 0.0f, 0.0f });
+		PatchFile::SortNearest(hits);
+		Check(hits.size() == 3 && hits[0].line == 1 && hits[1].line == 4 && hits[2].line == 6 && hits[2].distance == 300.0f, "nearby: exactly 300 counts, 301 does not");
+		hits = PatchFile::Nearby("p", parsed.rules, sameDoorAndCell, { 0.0f, 0.0f, 400.0f });
+		Check(hits.empty(), "nearby: height counts (3D)");
+		Check(PatchFile::Distance({ 0, 0, 0 }, { 3, 4, 12 }) == 13.0f, "Distance is 3D");
+		std::vector<PatchFile::Hit> unsorted{ { "b", 2, 50.0f }, { "a", 9, 10.0f }, { "c", 1, 50.0f } };
+		PatchFile::SortNearest(unsorted);
+		Check(unsorted[0].line == 9 && unsorted[1].line == 2 && unsorted[2].line == 1, "SortNearest: nearest first, ties keep their order");
+	}
+
+	// --- 0.4: patch name input, entry counts, list lines.
+	{
+		for (const char* input : { "My", "My_DOOR", "My_door", "My_DOOR.ini", "My_door.INI", "  MY_Door.Ini  ", "My_DOOR_door.ini", "My_DOOR.ini_DOOR" }) {
+			const auto name = PatchFile::NormalizeName(input);
+			Check(name && EqualsNoCase(*name, "My") && (*name == "My" || *name == "MY"), std::string("NormalizeName strips the suffix: ") + input);
+		}
+		Check(PatchFile::NormalizeName("My_DOORS") == "My_DOORS" && PatchFile::NormalizeName("Door") == "Door" && PatchFile::NormalizeName("DOOR_x") == "DOOR_x" &&
+				  PatchFile::NormalizeName("my_doo") == "my_doo",
+			"NormalizeName keeps names that only look like the suffix");
+		Check(!PatchFile::NormalizeName("_DOOR") && !PatchFile::NormalizeName("_door.ini") && !PatchFile::NormalizeName("_DOOR_DOOR.ini"),
+			"NormalizeName: nothing left after stripping is refused");
+		Check(PatchFile::NormalizeName("a b_DOOR") == "a b" && PatchFile::NormalizeName("a _DOOR") == "a", "NormalizeName: spaces before the suffix go too");
+
+		Check(PatchFile::CountEntries("") == 0 && PatchFile::CountEntries("; Door = x\n\n; comment\n") == 0, "CountEntries: none in an empty or comment-only file");
+		Check(PatchFile::CountEntries("Door = a|b\nDoor-Conditional = x | a|b\n  door = c\nDOOR-CONDITIONAL = d\n") == 4, "CountEntries: both keys, any case");
+		Check(PatchFile::CountEntries("Door = {\n  a|b\n}\nDoor = c\n") == 2, "CountEntries: a braced entry over several lines counts once");
+		Check(PatchFile::CountEntries("Door = { a|b\n; note\nDoor = c }\nDoor = z\n") == 2, "CountEntries: lines inside braces are not entries");
+		Check(PatchFile::CountEntries("Bogus = a\nnot an entry\nDoor = a\r\nDoor = b\r\n") == 2, "CountEntries: unknown keys and CRLF");
+
+		Check(PatchFile::ListLine(3, "Mine", 5) == "3. Mine        (5 entries)", "ListLine: 8 spaces, then the count");
+		Check(PatchFile::ListLine(21, "Mine", 1) == "21. Mine        (1 entry)" && PatchFile::ListLine(1, "x", 0) == "1. x        (0 entries)", "ListLine: 1 entry, 0 entries");
+	}
+
+	// --- Planner hook: the position check and the log throttles (game-free parts of Hooks.cpp's PathingDoor hook).
+	{
+		const float inf = std::numeric_limits<float>::infinity();
+		const float nan = std::numeric_limits<float>::quiet_NaN();
+		Check(PlannerGuard::PositionOk(0.0f, 0.0f, 0.0f), "planner: the origin is a usable position");
+		Check(PlannerGuard::PositionOk(-5599.0f, -2898.0f, 145.0f), "planner: an ordinary exterior position is usable");
+		Check(PlannerGuard::PositionOk(100000.0f, -100000.0f, -2000.0f), "planner: far from the origin but inside the world is usable");
+		Check(!PlannerGuard::PositionOk(nan, 0.0f, 0.0f) && !PlannerGuard::PositionOk(0.0f, nan, 0.0f) && !PlannerGuard::PositionOk(0.0f, 0.0f, nan),
+			"planner: NaN in any component is refused");
+		Check(!PlannerGuard::PositionOk(inf, 0.0f, 0.0f) && !PlannerGuard::PositionOk(0.0f, -inf, 0.0f) && !PlannerGuard::PositionOk(0.0f, 0.0f, inf),
+			"planner: infinity in any component is refused");
+		Check(PlannerGuard::PositionOk(134217000.0f, 0.0f, 0.0f) && !PlannerGuard::PositionOk(134217728.0f, 0.0f, 0.0f) &&
+				  !PlannerGuard::PositionOk(0.0f, -134217728.0f, 0.0f) && !PlannerGuard::PositionOk(1.0e30f, 0.0f, 0.0f),
+			"planner: x and y must stay inside the 16-bit cell grid (32768 cells of 4096)");
+		Check(PlannerGuard::PositionOk(0.0f, 0.0f, 1.0e6f) && PlannerGuard::PositionOk(0.0f, 0.0f, -1.0e6f) && !PlannerGuard::PositionOk(0.0f, 0.0f, 1.1e6f) &&
+				  !PlannerGuard::PositionOk(0.0f, 0.0f, -1.0e9f),
+			"planner: z limit");
+
+		using Clock = PlannerGuard::Throttle::Clock;
+		PlannerGuard::Throttle throttle;
+		const auto             t0 = Clock::now();
+		const auto             ten = std::chrono::seconds(10);
+		Check(throttle.Allow(7, t0, ten), "throttle: the first line for a door is written");
+		Check(!throttle.Allow(7, t0 + std::chrono::seconds(3), ten), "throttle: a second line within the interval is not");
+		Check(throttle.Allow(8, t0 + std::chrono::seconds(3), ten), "throttle: another door has its own interval");
+		Check(!throttle.Allow(7, t0 + std::chrono::milliseconds(9999), ten), "throttle: still quiet just before the interval ends");
+		Check(throttle.Allow(7, t0 + ten, ten), "throttle: written again once the interval has passed");
+		Check(!throttle.Allow(7, t0 + ten + std::chrono::seconds(5), ten), "throttle: the interval restarts at the line written");
+		Check(throttle.Allow(7, t0 + ten + ten, ten), "throttle: and passes again 10 s later");
+
+		PlannerGuard::Throttle once;
+		Check(once.Allow(1, t0, Clock::duration::max()), "once: the first time is written");
+		Check(!once.Allow(1, t0 + std::chrono::hours(1000), Clock::duration::max()) && !once.Allow(1, t0, Clock::duration::max()), "once: never again for that key");
+		Check(once.Allow(2, t0, Clock::duration::max()), "once: other keys are independent");
+		once.Clear();
+		Check(once.Allow(1, t0, Clock::duration::max()), "once: Clear starts over");
+
+		// 0.5: reverse-search edge filter.
+		Check(PlannerGuard::DestinationIsCell(0x1234, 0, 0x1234), "reverse: an interior destination is the cell it names");
+		Check(!PlannerGuard::DestinationIsCell(0x1234, 0, 0x4321), "reverse: an interior destination is not another cell");
+		Check(!PlannerGuard::DestinationIsCell(0x1234, 0x4321, 0x4321), "reverse: an interior destination ignores the exterior cell");
+		Check(PlannerGuard::DestinationIsCell(0, 0x77, 0x77), "reverse: an exterior destination is the exterior cell at its position");
+		Check(!PlannerGuard::DestinationIsCell(0, 0x77, 0x78) && !PlannerGuard::DestinationIsCell(0, 0, 0x78), "reverse: another or unknown exterior cell is not it");
+		Check(!PlannerGuard::DestinationIsCell(0, 0, 0) && !PlannerGuard::DestinationIsCell(0x1234, 0, 0), "reverse: an unknown door cell never matches");
+		Check(PlannerGuard::DropReverseEdge(true, false), "reverse: the partner is redirected elsewhere -> drop the edge");
+		Check(!PlannerGuard::DropReverseEdge(true, true), "reverse: the partner's redirect leads into the door's cell -> keep it");
+		Check(!PlannerGuard::DropReverseEdge(false, false) && !PlannerGuard::DropReverseEdge(false, true), "reverse: the partner is not redirected -> keep it");
+
+		// 0.5: ghost-door marks.
+		using Marks = PlannerGuard::RecentMarks;
+		Marks      marks;
+		const auto five = std::chrono::seconds(5);
+		Check(!marks.Recent(10, t0, five), "marks: nothing marked yet");
+		marks.Mark(10, 99, t0);
+		Check(marks.Recent(10, t0 + std::chrono::seconds(1), five) == 99u, "marks: recent, with the source that marked it");
+		Check(marks.Recent(10, t0 + five, five) == 99u, "marks: still recent exactly at the window");
+		Check(!marks.Recent(10, t0 + five + std::chrono::milliseconds(1), five), "marks: gone after the window");
+		Check(!marks.Recent(11, t0, five), "marks: another key is not marked");
+		marks.Mark(10, 55, t0 + std::chrono::seconds(10));
+		Check(marks.Recent(10, t0 + std::chrono::seconds(12), five) == 55u, "marks: marking again renews it with the new source");
+		marks.Mark(12, 1, t0 + std::chrono::seconds(100));
+		Check(!marks.Recent(10, t0 + std::chrono::seconds(100), std::chrono::hours(1)), "marks: entries older than a minute are dropped on the next mark");
+		marks.Clear();
+		Check(!marks.Recent(12, t0 + std::chrono::seconds(100), five), "marks: Clear forgets everything");
+	}
+
+	// --- 0.6: selectors, numbered entries, switching entries off and on, the calendar text.
+	{
+		using PatchFile::ParseEntryArgs;
+		using PatchFile::ParseListArgs;
+
+		// selectors
+		auto a = ParseEntryArgs("--5--");
+		Check(!a.hasFile && a.entry == 5, "selector: '--5--' is entry 5 of the default file");
+		a = ParseEntryArgs("--2-- --5--");
+		Check(a.hasFile && a.fileNumber == 2 && a.entry == 5, "selector: '--2-- --5--' is file 2, entry 5");
+		a = ParseEntryArgs("MyPatch --5--");
+		Check(a.hasFile && !a.fileNumber && a.fileName == "MyPatch" && a.entry == 5, "selector: a name and an entry");
+		a = ParseEntryArgs("  My Patch_DOOR.ini   --12--  ");
+		Check(a.hasFile && a.fileName == "My Patch_DOOR.ini" && a.entry == 12, "selector: a name with a space, extra blanks, a _DOOR.ini suffix (stripped later)");
+		a = ParseEntryArgs("MyPatch");
+		Check(a.hasFile && a.fileName == "MyPatch" && !a.entry, "selector: no entry number -> none");
+		a = ParseEntryArgs("");
+		Check(!a.hasFile && !a.entry, "selector: nothing at all");
+		a = ParseEntryArgs("--5-- --2--");
+		Check(a.hasFile && a.fileNumber == 5 && a.entry == 2, "selector: the entry is always the last one");
+		a = ParseEntryArgs("5");
+		Check(!a.entry && a.hasFile && a.fileName == "5", "selector: a bare 5 is not an entry number");
+
+		auto l = ParseListArgs("");
+		Check(!l.hasFile && l.page.empty(), "list args: nothing");
+		l = ParseListArgs("next");
+		Check(!l.hasFile && l.page == "next", "list args: next");
+		l = ParseListArgs("2");
+		Check(!l.hasFile && l.page == "2", "list args: a bare number is a page");
+		l = ParseListArgs("--3-- prev");
+		Check(l.hasFile && l.fileNumber == 3 && l.page == "prev", "list args: file number and prev");
+		l = ParseListArgs("MyPatch 4");
+		Check(l.hasFile && l.fileName == "MyPatch" && l.page == "4", "list args: name and page");
+		l = ParseListArgs("MyPatch");
+		Check(l.hasFile && l.fileName == "MyPatch" && l.page.empty(), "list args: just a name");
+
+		// numbering, with OFF entries
+		const std::string file =
+			"; first door\n"
+			"Door = 0x1~A.esm|1|2|3|0x10~A.esm|90|0|navmesh\n"
+			"\n"
+			"; braced one\n"
+			"Door-Conditional = {\n"
+			"    IS:B.esp|\n"
+			"    NOT:C.esp|\n"
+			"    0x2~A.esm|4|5|6|edid:Cell~A.esm|SW\n"
+			"}\n"
+			"Door = 0x3~A.esm|7|8|9|0x30~A.esm\n";
+		auto entries = PatchFile::ListEntries(file);
+		Check(entries.size() == 3, "entries: three in the file");
+		Check(entries.size() == 3 && entries[0].number == 1 && entries[0].firstLine == 2 && entries[0].lastLine == 2 && entries[0].on && entries[0].note == "first door",
+			"entries: first is on line 2 with its note");
+		Check(entries.size() == 3 && entries[1].conditional && entries[1].firstLine == 5 && entries[1].lastLine == 9 && entries[1].note == "braced one",
+			"entries: the braced one spans lines 5-9");
+		Check(entries.size() == 3 && entries[1].conditions == "IS:B.esp, NOT:C.esp" && entries[1].door == "0x2~A.esm" && entries[1].destination == "edid:Cell~A.esm" &&
+				  entries[1].x == "4" && entries[1].z == "6",
+			"entries: conditions and fields of the braced one");
+		Check(entries.size() == 3 && entries[2].number == 3 && entries[2].firstLine == 10 && entries[2].note.empty(), "entries: the third has no note (its line above is not a comment)");
+		Check(entries.size() == 3 && PatchFile::EntryLine(entries[0]) == "1. line 2  ON  Door  0x1~A.esm -> 0x10~A.esm (1, 2, 3)  ; first door",
+			"entries: list line of a plain entry");
+		Check(entries.size() == 3 && PatchFile::EntryLine(entries[1]) == "2. line 5  ON  Door-Conditional  0x2~A.esm -> edid:Cell~A.esm (4, 5, 6)  if IS:B.esp, NOT:C.esp  ; braced one",
+			"entries: list line of a conditional entry");
+
+		// toggling a single-line entry
+		auto off1 = PatchFile::SetEntry(file, 1, std::nullopt);
+		Check(off1.ok && off1.changed && !off1.nowOn, "toggle: entry 1 goes off");
+		Check(off1.content.find("; first door\n;OFF Door = 0x1~A.esm|1|2|3|0x10~A.esm|90|0|navmesh\n") != std::string::npos, "toggle: the line is prefixed, the note stays");
+		const auto parsedOff = PatchFile::Parse(off1.content, "t_DOOR.ini");
+		Check(parsedOff.errors.empty() && parsedOff.rules.size() == 2, "toggle: the parser sees a switched-off entry as a comment (2 rules left)");
+		const auto offEntries = PatchFile::ListEntries(off1.content);
+		Check(offEntries.size() == 3 && !offEntries[0].on && offEntries[1].on && offEntries[2].on && offEntries[0].number == 1 && offEntries[0].firstLine == 2,
+			"toggle: the off entry is still listed, same number, marked OFF");
+		Check(offEntries.size() == 3 && offEntries[0].door == "0x1~A.esm" && offEntries[0].note == "first door", "toggle: an off entry keeps its fields and its note");
+		Check(!offEntries.empty() && PatchFile::EntryLine(offEntries[0]) == "1. line 2  OFF  Door  0x1~A.esm -> 0x10~A.esm (1, 2, 3)  ; first door", "toggle: list line says OFF");
+		const auto back1 = PatchFile::SetEntry(off1.content, 1, std::nullopt);
+		Check(back1.ok && back1.changed && back1.nowOn && back1.content == file, "toggle: off then on gives the original text back");
+
+		// a braced entry: every line
+		auto off2 = PatchFile::SetEntry(file, 2, false);
+		Check(off2.ok && off2.changed && !off2.nowOn, "toggle: braced entry goes off");
+		Check(off2.content.find(";OFF Door-Conditional = {\n;OFF     IS:B.esp|\n;OFF     NOT:C.esp|\n;OFF     0x2~A.esm|4|5|6|edid:Cell~A.esm|SW\n;OFF }\n") != std::string::npos,
+			"toggle: all five lines of the braced entry are prefixed");
+		Check(off2.content.find("; braced one\n;OFF Door-Conditional") != std::string::npos, "toggle: the braced entry's note stays above it");
+		const auto parsed2 = PatchFile::Parse(off2.content, "t_DOOR.ini");
+		Check(parsed2.errors.empty() && parsed2.rules.size() == 2, "toggle: the parser skips every line of the off braced entry");
+		const auto entries2 = PatchFile::ListEntries(off2.content);
+		Check(entries2.size() == 3 && !entries2[1].on && entries2[1].firstLine == 5 && entries2[1].lastLine == 9 && entries2[1].conditions == "IS:B.esp, NOT:C.esp" &&
+				  entries2[1].door == "0x2~A.esm" && entries2[2].number == 3 && entries2[2].on,
+			"toggle: the off braced entry is one OFF entry, the entry after it keeps number 3");
+		Check(PatchFile::SetEntry(off2.content, 2, true).content == file, "toggle: braced entry off then on is byte-identical");
+
+		// explicit on/off, unchanged, out of range
+		const auto already = PatchFile::SetEntry(file, 3, true);
+		Check(already.ok && !already.changed && already.nowOn && already.content == file, "toggle: switching an on entry on changes nothing");
+		const auto alreadyOff = PatchFile::SetEntry(off1.content, 1, false);
+		Check(alreadyOff.ok && !alreadyOff.changed && !alreadyOff.nowOn && alreadyOff.content == off1.content, "toggle: switching an off entry off changes nothing");
+		Check(!PatchFile::SetEntry(file, 0, std::nullopt).ok && !PatchFile::SetEntry(file, 4, std::nullopt).ok, "toggle: entry 0 and entry 4 of 3 don't exist");
+		Check(!PatchFile::SetEntry("", 1, std::nullopt).ok, "toggle: an empty file has no entries");
+
+		// two entries off at once keep their numbers
+		const auto both = PatchFile::SetEntry(PatchFile::SetEntry(file, 1, false).content, 3, false);
+		const auto bothEntries = PatchFile::ListEntries(both.content);
+		Check(bothEntries.size() == 3 && !bothEntries[0].on && bothEntries[1].on && !bothEntries[2].on, "toggle: entries 1 and 3 off, 2 on");
+		Check(PatchFile::Parse(both.content, "t_DOOR.ini").rules.size() == 1, "toggle: one rule left");
+
+		// CRLF line endings and a BOM are kept
+		const std::string crlf = "\xEF\xBB\xBF; note\r\nDoor = 0x1~A.esm|1|2|3|0x10~A.esm\r\nDoor-Conditional = {\r\n  IS:A.esp|\r\n  0x2~A.esm|1|2|3|0x10~A.esm\r\n}\r\n";
+		const auto crlfOff = PatchFile::SetEntry(crlf, 1, false);
+		Check(crlfOff.content == "\xEF\xBB\xBF; note\r\n;OFF Door = 0x1~A.esm|1|2|3|0x10~A.esm\r\nDoor-Conditional = {\r\n  IS:A.esp|\r\n  0x2~A.esm|1|2|3|0x10~A.esm\r\n}\r\n",
+			"toggle: CRLF kept, the BOM stays first");
+		Check(PatchFile::SetEntry(crlfOff.content, 1, true).content == crlf, "toggle: CRLF text round-trips");
+		const auto bomFirst = PatchFile::SetEntry("\xEF\xBB\xBF" "Door = 0x1~A.esm|1|2|3|0x10~A.esm\n", 1, false);
+		Check(bomFirst.content == "\xEF\xBB\xBF;OFF Door = 0x1~A.esm|1|2|3|0x10~A.esm\n", "toggle: an entry on the very first line goes off after the BOM");
+		Check(PatchFile::ListEntries(bomFirst.content).size() == 1 && !PatchFile::ListEntries(bomFirst.content)[0].on, "toggle: and is listed OFF");
+		const auto noEol = PatchFile::SetEntry("Door = 0x1~A.esm|1|2|3|0x10~A.esm", 1, false);
+		Check(noEol.content == ";OFF Door = 0x1~A.esm|1|2|3|0x10~A.esm", "toggle: a last line without a newline");
+
+		// a comment inside an entry's braces survives both ways; a blank line too
+		const std::string inner = "Door = {\n  0x1~A.esm|1|2|3|\n\n  ; where to\n  0x10~A.esm\n}\nDoor = 0x2~A.esm|1|2|3|0x10~A.esm\n";
+		const auto innerOff = PatchFile::SetEntry(inner, 1, false);
+		const auto innerEntries = PatchFile::ListEntries(innerOff.content);
+		Check(innerEntries.size() == 2 && !innerEntries[0].on && innerEntries[0].lastLine == 6 && innerEntries[1].on && innerEntries[1].firstLine == 7,
+			"toggle: blank and comment lines inside the braces are part of the off entry");
+		Check(PatchFile::SetEntry(innerOff.content, 1, true).content == inner, "toggle: and round-trip");
+
+		// junk is not an entry; a note is only the line directly above
+		const std::string junk = "; a\n\nnot an entry\nDoor = 0x1~A.esm|1|2|3|0x10~A.esm\n;OFF ; just a comment\nBogus = 1\n;OFF Door = 0x2~A.esm|4|5|6|0x20~A.esm\n";
+		const auto junkEntries = PatchFile::ListEntries(junk);
+		Check(junkEntries.size() == 2 && junkEntries[0].note.empty() && junkEntries[0].firstLine == 4 && !junkEntries[1].on && junkEntries[1].firstLine == 7 && junkEntries[1].note.empty(),
+			"entries: junk lines are skipped and blank lines or other lines end a note");
+		const std::string unreadable = "Door = 0x1~A.esm|1|2\nDoor-Conditional = {\n IS:A.esp|\n";
+		const auto bad = PatchFile::ListEntries(unreadable);
+		Check(bad.size() == 2 && !bad[0].valid && !bad[1].valid, "entries: too few fields, or an open brace, are listed but unreadable");
+		Check(!bad.empty() && PatchFile::EntryLine(bad[0]) == "1. line 1  ON  Door  (cannot be read; see 'dr reload')", "entries: list line of an unreadable entry");
+
+		// the game's calendar
+		Check(PatchFile::FormatGameTime(14.0833f, 17.0f, 7, 201) == "14:05, 17 Last Seed, 4E 201", "time: 14:05, 17 Last Seed, 4E 201");
+		Check(PatchFile::FormatGameTime(0.0f, 1.0f, 0, 201) == "00:00, 1 Morning Star, 4E 201", "time: midnight on the 1st of Morning Star");
+		Check(PatchFile::FormatGameTime(23.999f, 31.0f, 11, 202) == "23:59, 31 Evening Star, 4E 202", "time: the last minute of the year");
+		Check(PatchFile::FormatGameTime(12.5f, 8.0f, 99, 201) == "12:30, 8 Evening Star, 4E 201", "time: an impossible month is clamped");
+	}
+
+	std::cout << std::format("{} checks, {} failed\n", g_checks, g_failures);
+	return g_failures == 0 ? 0 : 1;
+}

@@ -1,0 +1,357 @@
+# DoorRedirect
+
+An SKSE plugin that changes where load doors lead, from text files, with no patch plugin. A rule names a door
+reference and a destination (an interior cell or a worldspace, plus x, y, z). When the player or an NPC goes through
+that door, they arrive at the rule's destination instead of the door's teleport marker. No navmesh finalizing, no
+moved markers, and the rule can check the load order first.
+
+Requires SKSE and Address Library. Verified on Skyrim AE 1.7.104 (each patch site is checked at startup; on a
+version where they don't match, doors stay vanilla and the log says so).
+
+## Rule files
+
+Every `Data\SKSE\Plugins\DoorRedirect\*.json` is read once the game's data is loaded, in alphabetical order.
+`//` and `/* */` comments are allowed.
+
+```json
+{
+	"rules": [
+		{
+			"name": "Inn back door to the cellar",
+			"door": "0x0001A2B3|Skyrim.esm",
+			"when": "loaded(\"Open Cities Skyrim.esp\") && !loaded(\"Other.esp\")",
+			"doorPosition": [23320.47, -44530.21, -8.25],
+			"tolerance": 2,
+			"minZ": -30000,
+			"who": "all",
+			"to": {
+				"cell": "WhiterunBanneredMare",
+				"position": [-125.1, -1101.7, 68.0],
+				"angle": 90,
+				"placement": "navmesh"
+			}
+		}
+	]
+}
+```
+
+| key | required | meaning |
+|---|---|---|
+| `door` | yes | The door reference: `"<form ID>\|<plugin>"`. The form ID may be 1-8 hex digits with or without `0x`; a load-order byte is ignored. Must be a load door (one with a teleport). |
+| `to.cell` | one of | An interior cell: `"<form ID>\|<plugin>"` or its editor ID. |
+| `to.world` | one of | A worldspace for an exterior destination (`"Tamriel"`, `"0x3C\|Skyrim.esm"`); the position picks the cell. |
+| `to.position` | yes | `[x, y, z]` in the destination's coordinates. |
+| `to.angle` | no | Facing in degrees, clockwise from the world's north: 0 north, 90 east. The same number the Creation Kit shows as a reference's Z rotation and the console's `player.getangle z` prints. Default 0. Indoors the compass follows the cell's north marker, so it can read differently: the Bannered Mare's marker is turned 270 degrees, so `90` shows as south there. |
+| `to.placement` | no | How the point is used; see below. Default `navmesh`. |
+| `name` | no | A label for the log. |
+| `when` | no | A condition on the load order (below). Default: always. |
+| `doorPosition` | no | Where the door is expected to be. If the door is elsewhere, the rule does nothing (the setup isn't what the rule was written for). |
+| `tolerance` | no | How far from `doorPosition` the door may be, in units, on each axis. Default 2. |
+| `minZ` | no | A door below this height is ignored (e.g. dropped to -30000 to hide it). Default -30000. |
+| `who` | no | `"all"` (default), `"player"` or `"npcs"`. |
+
+A rule is also ignored while its door is deleted.
+
+**File order.** Rule files and patch files are sorted character by character, ignoring case, with `_` before everything else. It is lexicographic, not "natural" number order: `_`, `1`, `11`, `2`, `44`, `5`, `A` (so `11` comes before `2`, and `10` before `9`). `dr list-patches` numbers the patch files in this order. Name files with this in mind (e.g. `01_`, `02_` for fixed positions).
+
+**Which entry wins.** For each door the FIRST valid entry wins. Files are read in this order: the JSON files
+(alphabetical), then the `_DOOR.ini` patch files (alphabetical, below); within a file, top to bottom. An entry is
+valid when its conditions are true and everything it names exists (the plugins are loaded, the door and the
+destination cell are found, the door is a load door). An invalid entry is skipped and logged with the reason, and the
+next entry for the same door is tried. So put a `Door-Conditional` entry above a plain `Door` entry for the same
+door, or the plain one will always win.
+
+### Conditions (`when`)
+
+- `loaded("Name.esp")`: the plugin is active in the load order (any extension; names ignore case).
+- `crc("Name.esp") == 0x1A2B3C4D` (or `!=`): the plugin file in `Data` has this CRC-32, the value LOOT and xEdit
+  show. A missing file never equals any CRC. Only plugins named in a `crc(...)` are read, once per game session.
+- `true`, `false`, `!x`, `x && y`, `x || y`, and parentheses. `&&` binds tighter than `||`.
+
+Example: `(loaded("A.esp") || loaded("B.esp")) && !loaded("C.esp") && crc("A.esp") == 0x1A2B3C4D`
+
+### Placement
+
+| value | what happens |
+|---|---|
+| `navmesh` | What every door does: the game moves the arrival point to the nearest navmesh nearby (if there is navmesh there). |
+| `exact` | Exactly `position`. Outdoors the game still raises you if you would be under the terrain. |
+| `ground` | Outdoors: x, y as given, on the terrain (the game's landscape height there). Indoors: on the first floor below the point. |
+| `safe` | On the floor under the point if it is on the navmesh and there is room for a body there (nothing inside the terrain, no wall or object within ~32 units, ~128 units of headroom). Otherwise the nearest spot that passes both, searching rings up to 512 units around and the nearest navmesh triangles up to 2048 units away. Otherwise the navmesh snap. The navmesh is what catches a point inside a building's or a rock's closed shell: the room inside looks clear, but no navmesh goes there. Cells with no navmesh at all are judged on collision alone. |
+
+For the player, `safe` (and `ground` indoors) is done once the destination has finished loading, still behind the
+loading screen. An NPC is first put at the navmesh snap of the point. The spot is fixed once it is loaded there:
+straight away if the destination is loaded, otherwise when the NPC's 3D loads, for example when you follow it
+through. An NPC that has moved more than 128 units away from that point by then is left alone.
+
+## Patch files (`_DOOR.ini`)
+
+A shorter format, written by the `dr` console commands below or by hand. Files live in `Data\DoorRedirect\` and are named
+`<patch name>_DOOR.ini` (UTF-8 or ASCII). They are read once the game's data is loaded, after the JSON files, in
+alphabetical order, line by line. A line whose first non-blank character is `;` is a comment; blank lines are ignored;
+keys (`Door`, `Door-Conditional`) ignore case; spaces around `=`, `|` and each field are ignored.
+
+```ini
+; Whiterun: the back door of the Bannered Mare leads to the cellar
+Door = 0x16072~Skyrim.esm|23545.00|-44728.00|-74.30|0x9712~Skyrim.esm|90.00|-5.00|navmesh
+
+; only with Open Cities Skyrim and not with Foo.esp; put this ABOVE the plain entry for the same door
+Door-Conditional = {
+    IS:Open Cities Skyrim.esp|
+    NOT:Foo.esp|
+    NOT-CRC:1A2B3C4D~Bar.esp|
+    0x1A2B3~Skyrim.esm|100|200|300|edid:WhiterunBanneredMare~Skyrim.esm|SW
+}
+```
+
+`Door = <door>|<x>|<y>|<z>|<destination cell>[|<angle>[|<tilt>[|<placement>]]]`
+
+| field | meaning |
+|---|---|
+| `<door>` | `0x<hex>~<plugin file>`: the form ID relative to the plugin that defines the door reference (an ESL plugin uses its `0x000`-`0xFFF` IDs), or `edid:<editor id>~<plugin file>` (reference editor IDs only exist in game with po3's Tweaks). Must be a load door. |
+| `<x>\|<y>\|<z>` | The arrival point (numbers). |
+| `<destination cell>` | The same two forms, naming an interior cell or a worldspace. An interior cell sends the actor into that interior; a worldspace sends it outside, to the cell at the position. An exterior cell is accepted too (it means its worldspace). The game creates an exterior cell only when its area loads, so DoorRedirect asks the game for it when the rules are read (at start and on `dr reload`), at the grid of the entry's position: the cell must be at that position, in a worldspace defined by the cell's plugin or its masters. If it is found the entry works from the first use. If not (the position is outside that cell, or no such cell), the entry waits for the area to load and the door works normally until then; the log says which. Naming the worldspace is still the simplest, and `dr write-patch` writes it for an exterior destination. |
+| `<angle>` | Optional. Facing: a number in degrees (world heading, clockwise from north as the CK and `player.getangle z` show it: 0 north, 90 east), or a compass letter `N NE E SE S SW W NW` (any case). A letter means what the player's compass shows, so indoors it is relative to the cell's north marker. Default 0. |
+| `<tilt>` | Optional. View tilt in degrees as `player.getangle x` prints it (negative looks up). Default 0 (level). Player only. |
+| `<placement>` | Optional: `navmesh` (default), `exact`, `ground` or `safe`, as in the table below. |
+
+An optional field may be left empty to take its default: `...|<cell>|||exact`.
+
+`Door-Conditional = { ... }` (hand-written; `Door = { ... }` works too) puts conditions in front of an entry, each followed
+by `|`. The braces may span lines; newlines after a `|` are fine; comment lines inside are skipped.
+
+| condition | true when |
+|---|---|
+| `IS:<plugin>` | the plugin is loaded |
+| `NOT:<plugin>` | the plugin is not loaded |
+| `IS-CRC:<crc>~<plugin>` | the plugin is loaded and its file's CRC-32 is `<crc>` (8 hex digits, `0x` optional) |
+| `NOT-CRC:<crc>~<plugin>` | the opposite (also true when the plugin is not loaded) |
+
+All conditions must hold (AND). At most 10 per entry; more is an error and the entry is skipped. The first field that
+isn't one of the four condition kinds starts the normal entry.
+
+A bad entry is skipped and logged (file, line, reason); the entries around it still work. Patch entries apply to the
+player and to NPCs.
+
+## The `dr` console command
+
+Open the console (`~`) and type `dr help`. Since 0.6 the commands that change things (patch, add-door, set-destination,
+write-patch, toggle, ...) only work when `bEnableEditing = 1` in `DoorRedirect.ini` (see "Editing switch" below); the
+reading commands always work. Everything is held in memory only: an unfinished patch is lost when you leave
+the game (loading a save keeps it). To build a patch entry:
+
+1. `dr patch MyPatch` (or `dr list-patches`, then `dr patch --3--`): choose the file `Data\DoorRedirect\MyPatch_DOOR.ini`.
+   It needn't exist yet.
+2. Stand in front of a load door and `dr add-door`. Either click the door in the console first (select it), or select
+   nothing: then close the console and activate or walk through the door. It is not used; you come back to where you
+   stood and the door is registered. (`dr cancel` stops waiting.)
+3. Go through to where the door should lead, stand where you want to arrive, facing the way you want to face, and
+   `dr set-destination`.
+4. `dr write-patch [note]`. The entry is added to the file (with the note as a comment line) and takes effect
+   at once; the file is rewritten atomically. If an earlier entry for that door wins, the game tells you which.
+
+| command | what it does |
+|---|---|
+| `dr patch <name>` / `dr patch --<n>--` | Choose (or start) the patch file `<name>_DOOR.ini`. `--<n>--` is line n of the last `dr list-patches`. Every command that takes a patch name drops a trailing `_DOOR` or `_DOOR.ini` (any case), so the suffix is never doubled. |
+| `dr list-patches [<page>\|next\|prev]` | List the patch files, 20 per page, numbered, each followed by its number of entries, for example `2. MyPatch        (3 entries)`. |
+| `dr list-entries [<file>] [<page>\|next\|prev]` (alias `entries`) | (0.6) List the entries of a patch file, numbered in file order, ON or OFF (see "Entries" below). |
+| `dr toggle [<file>] --<N>--` (aliases `entry-toggle`; `dr entry-on`, `dr entry-off`) | (0.6) Switch entry N of a file on or off (see "Entries" below). |
+| `dr door-info [<door>]` (alias `door`) | (0.6) Everything known about a door (see "Door info" below). |
+| `dr tp-door-dest [<door>] [force]` (alias `tp-arrival`) | (0.6) Go to where a door drops the player, check the spot and go back if it is unsafe (see below). |
+| `dr whereami` (alias `where`) | (0.6) Worldspace, cell, position, angles, navmesh triangle and the game's date and time. |
+| `dr add-door` | Register the selected load door, or (nothing selected) the next load door you use. Also saves where you stand. If a door is already registered it only says so; run the command again (as the very next `dr` command) to replace it. When the door is registered, it tells you if the open patch file already has entries for it. |
+| `dr print-door` | Show the registered door. |
+| `dr deregister-door` / `dr dereg-door` | Forget the door (run it twice to confirm). |
+| `dr tp-to-door` | Go back to where you stood when you ran `dr add-door`. |
+| `dr set-destination [force]` (`set-dest`) | Register where you stand (cell, position, facing, tilt). Refuses a spot more than 100 units above the ground (run it again to take the recommended z instead) or off the navmesh, unless `force` is given. A forced destination is written with placement `exact`. |
+| `dr conflicts [<door>]` (aliases `conflict`, `check-conflict`, `check-conflicts`, `conflict-check`, `conflict-checks`) | List every patch file that has entries for a door, with the number of entries: the door given (`0x<hex>~<plugin>` or `edid:<edid>~<plugin>`), else the selected one, else (nothing selected) the next load door you use (you go back to where you stood, nothing is registered; `dr cancel` stops waiting). Only one of this and `dr add-door` can be waiting at a time. |
+| `dr open-file <name>` / `dr open-file --<n>--` | Open the patch file in your default editor. |
+| `dr navm-check` | Is this position on a navmesh triangle (and how far away is the nearest one)? |
+| `dr print-dest` | Show the registered destination. |
+| `dr dereg-destination` / `dr dereg-dest` | Forget the destination (run it twice to confirm). |
+| `dr tp-to-destination` / `dr tp-to-dest` | Go to the registered destination. |
+| `dr write-patch [note]` (aliases `patch-write`, `write`) | Append the entry to `Data\DoorRedirect\<name>_DOOR.ini` (the command adds `_DOOR.ini` itself) and reload the rules. Afterwards door and destination are cleared; the patch stays chosen. |
+| `dr cancel` | While waiting for a door (add-door or conflicts): stop waiting. Otherwise (run twice) end the patch: clears patch, door and destination. |
+| `dr reload [<name>\|--<n>--]` | Re-read every rule file, or only the patch file `<name>`. All files are checked first: if any has an error, every error is printed (file, line, reason), the reload is refused and the current rules are kept. A patch file that was loaded before and is gone is reported, and its entries stop being used. It does not change routes NPCs have already planned: use `dr replan`. |
+| `dr replan [all]` | Make the selected NPC (or, with `all`, every loaded NPC except the player and the dead) plan its route again now, so a changed rule is used at once. `dr reload` alone doesn't change a route an NPC already planned; `dr replan` does. |
+| `dr status` | Patch file, door, destination, whether a door capture is waiting. |
+| `dr help` | The command list. |
+
+Whenever a door and a destination are both registered, every entry for the same door in ALL patch files whose destination is in the same interior cell or worldspace and within 300 units (3D) is reported as `*An entry for this door already exists ...* See line# N` (with the file name if it is not the open patch). Informational only; nothing is blocked.
+
+If a patch is still open when you load a save, a reminder is shown (console and a notification) a moment after the loading screen closes: which patch, whether a door and a destination are set, and whether the patch file has disappeared in the meantime.
+
+Any other `dr` command between the two runs of a "run it again" command cancels the confirmation.
+
+### Entries (0.6)
+
+`dr list-entries [<file>]` numbers every `Door` / `Door-Conditional` entry of a patch file (1-based, in file order,
+switched-off entries included):
+
+```
+DR: Entries in 'MyPatch' (3):
+1. line 2  ON  Door  0x16072~Skyrim.esm -> 0x9712~Skyrim.esm (23545.00, -44728.00, -74.30)  ; Bannered Mare back door
+2. line 5  OFF  Door-Conditional  0x1A2B3~Skyrim.esm -> edid:WhiterunBanneredMare~Skyrim.esm (100, 200, 300)  if IS:Open Cities Skyrim.esp, NOT:Foo.esp
+3. line 11  ON  Door  0x3~Skyrim.esm -> 0x30~Skyrim.esm (7, 8, 9)
+DR: Run 'dr toggle [<file>] --<N>--' to switch an entry on or off.
+```
+
+The note is the `;` comment line directly above the entry, if any. 20 entries per page (`next`, `prev` or a page number as
+the last word; more than one page adds a `Page x of y` line). A page word is `next`, `prev` or digits, so a file
+named like that must be given as `--<n>--`.
+
+`dr toggle`, `dr entry-on` and `dr entry-off` take `[<file>] --<N>--`. A FILE is `--<n>--` (a line of the last
+`dr list-patches`) or a patch name (a typed `_DOOR` / `_DOOR.ini` is dropped). An ENTRY is `--<N>--`, its number from
+`dr list-entries`. They stack in that order: `dr toggle --2-- --5--` is entry 5 of file 2, `dr toggle MyPatch --5--` an
+entry of MyPatch, and `dr toggle --5--` entry 5 of the default file: the open patch (`dr patch`), else the file the last
+`dr list-entries` showed. With neither: `DR: Which patch file? Run 'dr list-patches' and give the file first, e.g. 'dr toggle --2-- --5--'.`
+A wrong number: `DR: No entry number <n> in '<file>'. Run 'dr list-entries <file>' to list them.`
+
+Switching an entry off puts `;OFF ` in front of every one of its lines (both lines of a braced entry, all of them); on
+removes it. The note line above stays, nothing else in the file changes (line endings and a BOM are kept) and the file is
+rewritten atomically. A `;OFF ` line is only a comment to the rules, but `dr list-entries` lists it as an OFF entry with
+its number, so numbers never shift when you toggle. The change takes effect after `dr reload` and `dr replan all`:
+
+```
+DR: Entry 2 in 'MyPatch' is now on. Run 'dr reload' and then 'dr replan all' for the change to take effect.
+```
+
+(`dr list-patches` still counts only entries that are on.)
+
+### Door info (0.6)
+
+`dr door-info [<door>]` (`<door>` as for `dr conflicts`: `0x<hex>~<plugin>` or `edid:<edid>~<plugin>`, else the selected
+door, else with nothing selected the next door you use: you go back to where you stood, the result is printed and a short
+notification says so; `dr cancel` stops waiting). It prints:
+
+- the door: token, editor ID, base form (token, name), cell and worldspace, position, rotation in degrees, load door yes or no;
+- the vanilla destination from the door's teleport data: arrival marker position and rotation, the counterpart door (token,
+  editor ID, cell, worldspace) and the destination cell. If the counterpart isn't in memory the destination is "not loaded";
+- the navmesh at the arrival marker, twice: what the engine's own location builder says (the one the NPC planner uses; it
+  works for cells that aren't loaded: navmesh, triangle, and whether that triangle exists in the navmesh when it is in
+  memory) and what the loaded navmesh data says (if the destination is loaded), with "same as" / "DIFFERS from";
+- the door portal check for the door and its counterpart: in the navmesh(es) of the door's own cell, the portal
+  (`doorPortals`, else `closedDoors`) that belongs to the door: navmesh, triangle index, whether that index exists, and
+  whether the portal's door really is this door. If no portal names it, the nearest portal within 512 units is shown with
+  the door it belongs to. A cell that isn't loaded is reported as such;
+- DoorRedirect: the entry in use (file and line, or JSON rule), its destination, pending or not, and the planner's view
+  (what the hooked far side is, with the same engine navmesh check), or "no rule".
+
+### Going to a door's arrival point (0.6)
+
+`dr tp-door-dest [<door>] [force]` (alias `tp-arrival`): the door is the argument, else the selected door, else the last
+load door you went through this session; none: `DR: Select a door (or walk through one first).` The target is where the
+door drops the player now: the active entry's destination if there is one, else the vanilla arrival marker. You are
+teleported there first (the destination usually isn't loaded). When the move has finished, a ray from 128 units above the
+target finds the floor (if that meets a ceiling more than 48 units above the target, a second ray from 24 above is used),
+and the spot is checked: floor, room for a body, on the navmesh. Safe: you are put on the floor and
+`DR: At the arrival point of door <token>: x:..;y:..;z:.. (on navmesh, triangle n).` Not safe: without `force` you are sent
+back to where you were and `DR: The arrival point of door <token> is not safe (<reason>). Run 'dr tp-door-dest force' to go anyway.`;
+with `force` you stay (the message then says "not safe: <reason>; forced").
+
+### Where am I (0.6)
+
+`dr whereami` (alias `where`):
+
+```
+DR: WRLD: Tamriel 0x3C~Skyrim.esm          (an interior: "WRLD: none (interior)")
+DR: CELL:  0x1A26F~Skyrim.esm
+DR: pos-x: 23545.12; pos-y: -44728.50; pos-z: -74.30
+DR: rot-x: 0.00; rot-y: 0.00; rot-z: 90.00
+DR: navm: yes, 0x4B3C~Skyrim.esm, triangle 17          (or "DR: navm: no")
+DR: time: 14:05, 17 Last Seed, 4E 201
+```
+
+Editor IDs are empty when the game doesn't know them (exterior cells have none).
+
+### Editing switch (0.6)
+
+`[General] bEnableEditing` in `Data\SKSE\Plugins\DoorRedirect.ini` (a missing key is 0). Read at game start and by `dr reload`.
+With 0 these commands answer `DR: Editing is turned off. Set bEnableEditing = 1 in Data\SKSE\Plugins\DoorRedirect.ini, then run 'dr reload'.`:
+patch, add-door, set-destination, write-patch (and aliases), deregister-door, dereg-destination, toggle / entry-on /
+entry-off, open-file, tp-to-door, tp-to-dest, and `dr cancel` when it would end a patch (a waiting door capture can
+always be canceled). help, status, list-patches, list-entries, conflicts, door-info, tp-door-dest, whereami, navm-check,
+print-door, print-dest, reload and replan always work. `dr help` lists the editing commands only while editing is on,
+plus a line saying how to turn it on. The shipped `config\DoorRedirect.ini` has `bEnableEditing = 1` for development;
+release packages ship it as 0.
+
+## NPC route planning (0.3)
+
+NPCs choose a route across load doors with the game's route planner, which asks every door on a possible route
+"where does this door lead?" Before 0.3 that answer was always the door's original link, so NPCs could plan a trip
+through a redirected door as if it still went to the old place. Since 0.3 DoorRedirect answers for the planner with the
+rule's destination (cell or worldspace, and position), for rules whose `who` is `all` or `npcs` (the planner has no
+actor, so a rule with `who: "player"` never changes NPC routes). The door-state checks (`minZ`, `doorPosition`,
+deleted) apply as usual.
+
+- The destination must be on the navmesh. If the planner finds no navmesh there it drops that door as a route
+  (it does not fall back to the vanilla destination); the log says so once per door.
+- A destination position that is not a finite number, or lies outside the world, is refused (the vanilla answer is
+  kept, with a warning), because such a value can freeze the game.
+- A route an NPC planned before a rule changed (for example right before `dr reload`) is kept until the NPC plans
+  again. `dr reload` doesn't change it; `dr replan` (or waiting) does.
+- `bPlannerHook = 0` in `DoorRedirect.ini` leaves the planner alone: NPCs still arrive at the new destination when they
+  use the door, but they plan as if it led to the old one.
+
+### Return doors
+
+A redirect is one way. When an NPC plans a trip to a goal inside an interior X, the planner also searches backwards
+from X through X's own exit door D (the partner of the door you redirected), and D still says "this leads outside, to
+the redirected door L". Before 0.5 the plan could therefore walk to L, arrive at L's new destination instead, plan
+again and loop.
+
+Since 0.5 the planner looks at the right door in that backwards search. For a door D it expands there, DoorRedirect
+never applies D's own rule (the plan will really walk to and use D's partner L, so D's rule says nothing about it).
+It finds L from D's teleport data; if L has a rule for NPCs (`who` is `all` or `npcs`) whose destination is not D's
+cell, that backwards edge is dropped (the log, with `bTrace`, says `planner (reverse): door D: entry door L is
+redirected to <place>: route through it dropped`, at most once per door per 10 s). A rule with `who: "player"` never
+counts. Searches that start from the NPC (forward searches) behave as in 0.3.
+
+What is left:
+
+- A rule on the partner door D is still worth having. The backwards edge through D is only dropped because L is
+  redirected; and an NPC that uses D itself (leaving X) should arrive at the place you chose, which only D's own
+  rule does. A rule for NPCs on D also changes where the forward planner thinks D leads.
+- The goal is now "unreachable from that side" instead of a loop. An NPC far away who should reach X through your
+  redirected door R (R leads into X) does not get a route through R yet: the backwards search only sees X's own
+  doors. Making R an entry into X ("reverse entries") is not done; vanilla routes into X through other doors, if any,
+  still work. Until then the NPC idles or fails to path (the game's normal behaviour for an unreachable goal).
+- `bPlannerReverse = 0` switches the 0.5 handling off (the 0.4 behaviour).
+
+At game start DoorRedirect still logs one line for every redirected door (for NPCs) whose vanilla partner has no rule
+of its own: `door L redirected; its vanilla partner D_in (cell X) still leads back to L: ...`.
+
+## Settings
+
+`Data\SKSE\Plugins\DoorRedirect.ini`:
+
+```ini
+[General]
+bTrace = 0          ; 1 = log every use of a redirected door and why it did or didn't apply; for NPCs also where they are 1 s and 3 s after the door
+bPlannerHook = 1    ; 1 = NPCs plan their routes through a redirected door to its new destination (read at game start)
+bPlannerReverse = 1 ; 1 = (0.5) backwards route searches ignore an entry door whose partner is redirected elsewhere (read at game start)
+bEnableEditing = 0  ; 1 = (0.6) the commands that change things work (read at game start and by dr reload; a missing key is 0)
+```
+
+With `bTrace = 1` (0.5) the log also gets two lines (`door use before:` / `door use after:`) for every NPC use of a door that has a rule
+or whose linked door has one: the actor's process level (0 high ... 3 low), its cell and that cell's cellState, whether its
+3D is loaded, the destination and its cellState, and the caller's address (RVA) in the game. The +1 s / +3 s lines
+show the process level and cellState too. Also with `bTrace`, `ghost door:` lines name any door animation
+(SetOpenState) on the vanilla partner of a door that had a redirected NPC use in the last 5 s. These are diagnostics
+only; they change nothing.
+
+The log is `Documents\My Games\Skyrim Special Edition\SKSE\DoorRedirect.log`. Every rule file problem is reported
+there with the file and rule number.
+
+## Limits
+
+- See "Return doors" above: since 0.5 a backwards route through the interior's exit door is dropped when its partner is
+  redirected elsewhere, but NPCs from far away do not yet route INTO the interior through your redirected door.
+- A rule for NPCs makes the planner treat the door's far side as the rule's destination. If there is no navmesh
+  there, the planner drops the door as a route (logged once per door), so NPCs won't path through it at all.
+- Followers and the mount need nothing: when you use a door they are placed by the same navmesh snap DoorRedirect
+  already replaces. (The game code that reads a door's teleport data to place followers, IDs 40656/40661/41346/37648,
+  is the jail transfer, not door use; so there is no follower switch.)
+- The game preloads interiors that nearby doors lead to; a redirected destination isn't preloaded, so its loading
+  screen may take a little longer.
+- The "Door to ..." prompt still names the original destination.

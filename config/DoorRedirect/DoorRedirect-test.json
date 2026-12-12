@@ -1,0 +1,37 @@
+// DoorRedirect in-game test rules (dev setup only). Vanilla Skyrim.esm doors in Riverwood and Whiterun.
+// Remove this file when done testing.
+{
+	"rules": [
+		{
+			"name": "Riverwood inn front door to the Bannered Mare (navmesh, facing world east; the compass says south there)",
+			"door": "0x00013424|Skyrim.esm",
+			"when": "loaded(\"Skyrim.esm\") && !loaded(\"DoorRedirectNoSuchMod.esp\") && crc(\"Skyrim.esm\") == 0xCB135ED1",
+			"doorPosition": [23320.47, -44530.21, -8.25],
+			"tolerance": 2,
+			"to": { "cell": "WhiterunBanneredMare", "position": [-125.1, -1101.7, 68.0], "angle": 90 }
+		},
+		{
+			"name": "Riverwood inn, inside, to 2000 units above Riverwood (ground)",
+			"door": "0x00013419|Skyrim.esm",
+			"to": { "world": "Tamriel", "position": [23000, -44000, 2000], "placement": "ground" }
+		},
+		{
+			"name": "Bannered Mare front door, inside, to inside the Riverwood inn's walls (safe)",
+			"door": "0x00016072|Skyrim.esm",
+			"to": { "world": "Tamriel", "position": [23545, -44728, 20], "placement": "safe" }
+		},
+		{
+			"name": "Bannered Mare back door, inside: door position deliberately wrong, so it stays vanilla",
+			"door": "0x0005D6A5|Skyrim.esm",
+			"doorPosition": [-1152.0, -640.0, 125.0],
+			"tolerance": 2,
+			"to": { "world": "Tamriel", "position": [23000, -44000, 0] }
+		},
+		{
+			"name": "Bannered Mare back door, outside: condition false (wrong CRC), so it stays vanilla",
+			"door": "0x0002CC62|Skyrim.esm",
+			"when": "crc(\"Skyrim.esm\") == 0x12345678",
+			"to": { "world": "Tamriel", "position": [23000, -44000, 0] }
+		}
+	]
+}
