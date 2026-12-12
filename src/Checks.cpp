@@ -92,7 +92,7 @@ namespace Checks
 				continue;
 			}
 			if (e.state == State::kPending && !e.navPending.empty()) {
-				add(Kind::kNote, std::format("DR: {}: door {}: {}: its cell hasn't loaded yet (the game has a navmesh's data only once its cell has loaded), so the winner and the triangle haven't been checked; the entry waits for it.",
+				add(Kind::kNote, std::format("DR: {}: door {}: {}: the triangle hasn't been read from the plugin file (it is still being read, or the read failed) and its cell hasn't loaded (the game has a navmesh's data only then), so the winner and the triangle haven't been checked; the entry waits for either.",
 					where, e.doorToken, e.navPending));
 				continue;
 			}
@@ -123,6 +123,16 @@ namespace Checks
 			// (b) an interior destination with no door out
 			if (e.destInterior && e.destDoors && *e.destDoors == 0) {
 				add(Kind::kProblem, std::format("DR: {}: destination {} has no door out.", where, Or(e.destName, cellName(e.destInterior))));
+			}
+
+			// (f) 0.9 door-facing / door-away with no door to face
+			if (active && !e.facingWord.empty()) {
+				if (!e.facingDoor.empty() && !e.facingDoorKnown) {
+					add(Kind::kNote, std::format("DR: {}: {}:{} names a door that isn't in memory (its plugin isn't loaded, or no such reference), so the player will face heading 0.", where,
+						e.facingWord, e.facingDoor));
+				} else if (e.facingDoor.empty() && e.destInterior && e.destDoors && *e.destDoors == 0) {
+					add(Kind::kNote, std::format("DR: {}: {} finds no load door in {} (it has none), so the player will face heading 0.", where, e.facingWord, Or(e.destName, cellName(e.destInterior))));
+				}
 			}
 
 			// (d) an exterior cell named by the entry, and the cell its position is really in

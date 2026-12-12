@@ -157,7 +157,8 @@ namespace Console
 		std::string DestText(std::string_view a_first, const Session::DestReg& a_dest)
 		{
 			return std::format("{}\nPosition: {}\nHeading: x:{};y:{};z:{}\n{}\nWho: {}", a_first, DestCoords(a_dest), PatchFile::Fixed2(a_dest.tiltDegrees),
-				PatchFile::Fixed2(a_dest.rollDegrees), PatchFile::Fixed2(a_dest.angleDegrees), DestPlace(a_dest), Rules::Name(Session::Get().who));
+				PatchFile::Fixed2(a_dest.rollDegrees), a_dest.facingText.empty() ? PatchFile::Fixed2(a_dest.angleDegrees) : a_dest.facingText + " (worked out on arrival)", DestPlace(a_dest),
+				Rules::Name(Session::Get().who));
 		}
 
 		std::string DoorLabel()
@@ -651,7 +652,7 @@ namespace Console
 				return;
 			}
 			const auto& d = *s.dest;
-			const auto  entry = PatchFile::FormatEntry({ s.door->token, d.world ? d.worldToken : d.cellToken, d.x, d.y, d.z, d.angleDegrees, d.tiltDegrees, d.placement, std::string(Rules::Name(s.who)), s.prompt.value_or("") });
+			const auto  entry = PatchFile::FormatEntry({ s.door->token, d.world ? d.worldToken : d.cellToken, d.x, d.y, d.z, d.angleDegrees, d.tiltDegrees, d.placement, std::string(Rules::Name(s.who)), s.prompt.value_or(""), d.facingText });
 			const auto  fileName = s.patch + std::string(PatchFile::kSuffix);
 			const auto  path = Game::PatchDir() / fileName;
 
@@ -1193,6 +1194,64 @@ namespace Console
 				s.who == Rules::Who::kAll ? "everyone" : (s.who == Rules::Who::kPlayer ? "only the player" : "only NPCs")));
 		}
 
+		// dr set-facing door-away|door-facing|<degrees>|<letter>|current: the heading of the entry being built. door-away / door-facing (optionally
+		// :<door token>) are worked out on arrival; the rest are what `set-destination` records.
+		void SetFacing(std::string_view a_tail)
+		{
+			auto&      s = Session::Get();
+			const auto argument = Trim(a_tail);
+			const char* usage = "Use 'dr set-facing door-away|door-facing|<degrees>|N|NE|E|SE|S|SW|W|NW|current'. door-away / door-facing can name the door: door-away:0x16072~Skyrim.esm.";
+			if (!s.dest) {
+				Print(std::format("DR: No destination has been registered yet. Run 'dr set-destination' first. {}", usage));
+				return;
+			}
+			auto& d = *s.dest;
+			if (argument.empty()) {
+				Print(std::format("DR: Facing of the entry being built: {}. {}", d.facingText.empty() ? PatchFile::Fixed2(d.angleDegrees) + " degrees" : d.facingText, usage));
+				return;
+			}
+			std::string what;
+			if (const auto doorFacing = PatchFile::ParseDoorFacing(argument); doorFacing.isDoorFacing) {
+				if (!doorFacing.value) {
+					Print(std::format("DR: {}. {}", doorFacing.error, usage));
+					return;
+				}
+				d.facingText = PatchFile::FormatDoorFacing(*doorFacing.value);
+				what = std::format("{}: on arrival the player will face {} {}", d.facingText, doorFacing.value->away ? "away from" : "towards",
+					doorFacing.value->door ? "that door" : "the nearest load door to the arrival point (within 1024 units; heading 0 if there is none)");
+			} else if (EqualsNoCase(argument, "current")) {
+				auto* player = RE::PlayerCharacter::GetSingleton();
+				if (!player) {
+					Print("DR: The player isn't available.");
+					return;
+				}
+				d.facingText.clear();
+				d.angleDegrees = NormalizedDegrees(player->GetAngleZ());
+				d.tiltDegrees = static_cast<double>(player->GetAngleX()) * 180.0 / kPi;
+				what = std::format("{} degrees (your current heading), tilt {}", PatchFile::Fixed2(d.angleDegrees), PatchFile::Fixed2(d.tiltDegrees));
+			} else if (const auto letter = PatchFile::ParseCompass(argument)) {
+				d.facingText.clear();
+				for (const auto* name : { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }) {
+					if (EqualsNoCase(argument, name)) {
+						d.facingText = name;
+					}
+				}
+				what = std::format("{} (compass letter: {} degrees on the player's compass, the cell's north rotation added on arrival)", d.facingText, PatchFile::Fixed2(*letter));
+			} else {
+				double      value = 0.0;
+				const auto* end = argument.data() + argument.size();
+				const auto  [stop, ec] = std::from_chars(argument.data(), end, value);
+				if (ec != std::errc{} || stop != end || !std::isfinite(value)) {
+					Print(std::format("DR: '{}' is not a heading. {}", argument, usage));
+					return;
+				}
+				d.facingText.clear();
+				d.angleDegrees = std::fmod(std::fmod(value, 360.0) + 360.0, 360.0);
+				what = std::format("{} degrees", PatchFile::Fixed2(d.angleDegrees));
+			}
+			Print(std::format("DR: Facing for this entry: {}. 'dr write-patch' saves it with the entry; 'dr print-dest' shows it.", what));
+		}
+
 		// dr set-prompt [<text>]: the door prompt's text for the entry being built; no text = automatic (the destination's name).
 		void SetPrompt(std::string_view a_tail)
 		{
@@ -1291,6 +1350,8 @@ namespace Console
 			HelpLine{ false, "dr replan [all]                      make the selected NPC (or every loaded NPC) plan its route again. dr reload doesn't\n"
 			                 "                                     change routes NPCs already planned; dr replan does" },
 			HelpLine{ true, "dr set-who all|player|npcs            who the entry being built applies to (default all; written to the entry as who:<value>)" },
+			HelpLine{ true, "dr set-facing door-away|door-facing|<degrees>|<letter>|current   the heading of the entry being built: perpendicular to the nearest door at\n"
+			                "                                     the arrival point (away from it / towards it; door-away:<door> names the door), a heading, a compass letter, or yours now" },
 			HelpLine{ true, "dr set-prompt [<text>]              the door prompt's text for the entry being built (no text = automatic: the destination's name; written as prompt:<text>)" },
 			HelpLine{ false, "dr check [<file>]                    check the active entries (or every entry of one patch file) for problems: a last way into an interior removed, no door out, ..." },
 			HelpLine{ true, "dr enable-editing                    turn editing on until you quit the game (DoorRedirect.ini is not changed)" },
@@ -1349,6 +1410,7 @@ namespace Console
 		Command{ { "check" }, CheckPatches },
 		Command{ { "set-who" }, SetWho, true },
 		Command{ { "set-prompt" }, SetPrompt, true },
+		Command{ { "set-facing" }, SetFacing, true },
 		Command{ { "enable-editing" }, EnableEditing },
 		Command{ { "disable-editing" }, DisableEditing },
 			Command{ { "replan" }, Replan },

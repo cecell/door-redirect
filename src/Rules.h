@@ -48,6 +48,14 @@ namespace Rules
 		std::string   winner;  // plugin file name, as written
 	};
 
+	// 0.9 `door-facing` / `door-away` as the angle of a patch-file entry: at arrival the player faces exactly perpendicular to a door's
+	// plane (src/Facing.h). `door` names the door; none = the nearest load door to the arrival point.
+	struct DoorFacing
+	{
+		bool                   away{ false };  // door-away: facing away from the door, as if just walked out of it; else door-facing: towards it
+		std::optional<FormRef> door;
+	};
+
 	struct Rule
 	{
 		std::string file;    // the rule file's name, for messages
@@ -68,6 +76,7 @@ namespace Rules
 		std::optional<NavmeshTarget> navmesh;  // 0.8 INI Door-Navmesh: set instead of cell/world/position (position is filled in at run time)
 		std::array<float, 3>    position{};
 		std::optional<float>    angleDegrees;  // facing, degrees clockwise from north (+Y); default 0
+		std::optional<DoorFacing> doorFacing;  // 0.9 INI angle door-facing / door-away[:<door>]: the heading is worked out at arrival (angleDegrees and compassDegrees are then unused)
 		std::optional<float>    compassDegrees;  // INI compass letter: heading on the player's compass; world heading = this + the cell's north rotation
 		float                   tiltDegrees{ 0.0f };  // INI: view tilt as `player.getangle x` prints it (negative = up)
 		bool                    cellMayBeExterior{ false };  // INI: "cell" may name an interior cell, an exterior cell (-> its worldspace) or a worldspace itself

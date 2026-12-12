@@ -2,8 +2,12 @@
 
 #include "Crc32.h"
 #include "ExteriorGrid.h"
+#include "Facing.h"
+#include "NavmeshFile.h"
 #include "PatchFile.h"
 #include "PlannerGuard.h"
+
+#include <thread>
 
 namespace Game
 {
@@ -27,6 +31,15 @@ namespace Game
 		std::array<float, 3> centroid{};
 		std::string          reason;  // failed
 		std::atomic<bool>    doorLogged{ false };  // "not resolved yet; the door works normally for NPCs" is logged once
+		// 0.9: the triangle is read from the winner plugin's file at start (NavmeshFile, skqe) instead of waiting for the cell. Main
+		// thread only (the worker gets copies and hands its answer back as a task).
+		std::string           owner;           // the plugin that defines the navmesh form ("" for an editor-ID navmesh: no file read)
+		std::uint32_t         localId{ 0 };    // its form ID inside `owner` (low 12 bits for an ESL)
+		std::filesystem::path winnerPath;      // Data\<winner>, absolute
+		int                   fileState{ 0 };  // 0 not asked, 1 being read, 2 done (answer applied), 3 the read failed (the cell-load path stays the way)
+		bool                  fromFile{ false };  // `centroid` came from the file
+		bool                  verified{ false };  // the loaded navmesh was seen and agrees (the winner is its last file); set once its cell has loaded
+		double                fileMilliseconds{ 0.0 };
 	};
 
 	namespace
@@ -556,6 +569,14 @@ namespace Game
 			target->triangle = nav.triangle;
 			target->winner = nav.winner;
 			target->approx = info->approxLocation;
+			if (!nav.mesh.IsEditorId()) {
+				const auto* owner = LoadedPlugin(nav.mesh.plugin);
+				target->owner = nav.mesh.plugin;
+				target->localId = owner && owner->IsLight() ? (nav.mesh.localId & 0xFFF) : nav.mesh.localId;
+				if (const auto* winnerFile = LoadedPlugin(nav.winner)) {
+					target->winnerPath = std::filesystem::absolute(std::filesystem::path("Data") / std::string(winnerFile->GetFilename()));
+				}
+			}
 			if (view->world == 0) {
 				target->interior = RE::TESForm::LookupByID<RE::TESObjectCELL>(view->cellOrGrid);
 				if (!target->interior || !target->interior->IsInteriorCell()) {
@@ -632,9 +653,12 @@ namespace Game
 
 		// Looks at the navmesh now if its cell is loaded (a_cell: the cell that has just finished loading, trusted as complete).
 		// Main thread. a_queueRebuild: false when the caller is rebuilding the rules itself.
+		// 0.9: a target already resolved from the plugin file (state resolved, not yet `verified`) is checked against the loaded navmesh:
+		// its last source file must be the winner. The triangle then comes from the game's data only if the file didn't provide it.
 		void TryResolveNav(NavTarget& a_target, RE::TESObjectCELL* a_cell, bool a_queueRebuild)
 		{
-			if (a_target.state.load(std::memory_order_acquire) != kNavPending) {
+			const auto before = a_target.state.load(std::memory_order_acquire);
+			if (before == kNavFailed || (before == kNavResolved && a_target.verified)) {
 				return;
 			}
 			RE::TESObjectCELL* cell = IsCellOfTarget(a_target, a_cell) ? a_cell : NavCellIfLoaded(a_target);
@@ -683,7 +707,23 @@ namespace Game
 			const auto& a = mesh->vertices[triangle.vertices[0]].location;
 			const auto& b = mesh->vertices[triangle.vertices[1]].location;
 			const auto& c = mesh->vertices[triangle.vertices[2]].location;
-			a_target.centroid = { (a.x + b.x + c.x) / 3.0f, (a.y + b.y + c.y) / 3.0f, (a.z + b.z + c.z) / 3.0f };
+			const std::array<float, 3> loaded{ (a.x + b.x + c.x) / 3.0f, (a.y + b.y + c.y) / 3.0f, (a.z + b.z + c.z) / 3.0f };
+			if (before == kNavResolved) {
+				// Read from the plugin file earlier: the loaded navmesh agrees on the winner and has the triangle. The centroids should be equal.
+				const auto off = std::max({ std::abs(loaded[0] - a_target.centroid[0]), std::abs(loaded[1] - a_target.centroid[1]), std::abs(loaded[2] - a_target.centroid[2]) });
+				a_target.verified = true;
+				if (off > 1.0f) {
+					SKSE::log::warn("{}: navmesh {} triangle {}: the loaded navmesh puts the centroid at ({:.1f}, {:.1f}, {:.1f}), {:.1f} units from the one read from {}; the file's point is kept (check the plugin and the load order)",
+						a_target.label, a_target.meshText, a_target.triangle, loaded[0], loaded[1], loaded[2], off, a_target.winner);
+				} else {
+					SKSE::log::info("{}: navmesh {} triangle {}: its cell {} has loaded; the winner is {} as required and the triangle matches what was read from the file", a_target.label,
+						a_target.meshText, a_target.triangle, Name(cell), winnerNow);
+				}
+				return;
+			}
+			a_target.centroid = loaded;
+			a_target.fromFile = false;
+			a_target.verified = true;
 			a_target.state.store(kNavResolved, std::memory_order_release);
 			SKSE::log::info("{}: navmesh {} triangle {} (winner {}, as required) is at ({:.1f}, {:.1f}, {:.1f}) in {}; the entry is active now", a_target.label, a_target.meshText,
 				a_target.triangle, winnerNow, a_target.centroid[0], a_target.centroid[1], a_target.centroid[2], Name(cell));
@@ -694,6 +734,12 @@ namespace Game
 		{
 			const std::scoped_lock lock{ g_navLock };
 			std::erase_if(g_navTargets, [](const auto& item) { return item.second->state.load(std::memory_order_acquire) == kNavFailed; });
+			// 0.9: a plugin file that could not be read is tried again too.
+			for (const auto& [key, target] : g_navTargets) {
+				if (target->fileState == 3) {
+					target->fileState = 0;
+				}
+			}
 		}
 
 		struct RuleFile
@@ -961,6 +1007,109 @@ namespace Game
 		}
 	}
 
+	// ---- 0.9: Door-Navmesh triangles from the plugin file (docs/research/navmesh-from-plugin.md)
+	namespace
+	{
+		// Main thread: the worker's answer for one target. Only a target still waiting for its cell takes it (the cell may have loaded
+		// first, or the entry failed some other way).
+		void ApplyNavFileResult(const std::shared_ptr<NavTarget>& a_target, const NavmeshFile::Result& a_result)
+		{
+			using Status = NavmeshFile::Status;
+			a_target->fileMilliseconds = a_result.milliseconds;
+			if (a_result.status == Status::kReadFailed) {
+				a_target->fileState = 3;
+				SKSE::log::warn("{}: navmesh {} triangle {}: not read from the plugin file ({}); the entry waits for its cell to load instead", a_target->label, a_target->meshText,
+					a_target->triangle, a_result.reason);
+				return;
+			}
+			a_target->fileState = 2;
+			if (a_target->state.load(std::memory_order_acquire) != kNavPending) {
+				return;  // its cell loaded first (resolved or failed), or an earlier answer failed it
+			}
+			if (a_result.status == Status::kOk) {
+				a_target->centroid = a_result.centroid;
+				a_target->fromFile = true;
+				a_target->state.store(kNavResolved, std::memory_order_release);
+				SKSE::log::info("{}: navmesh {} triangle {} (winner {}) is at ({:.1f}, {:.1f}, {:.1f}), read from the plugin file in {:.1f} ms; the entry is active now (the loaded navmesh confirms the winner once its cell has loaded)",
+					a_target->label, a_target->meshText, a_target->triangle, a_target->winner, a_target->centroid[0], a_target->centroid[1], a_target->centroid[2], a_result.milliseconds);
+				if (const auto set = Current()) {
+					for (const auto& [doorId, active] : set->byDoor) {
+						if (active.nav == a_target) {
+							LogReturnDoor(*set, doorId, active);
+						}
+					}
+				}
+			} else {
+				a_target->reason = std::format("navmesh {}: {}", a_target->meshText, a_result.reason);
+				a_target->state.store(kNavFailed, std::memory_order_release);
+				SKSE::log::warn("{}: {}; entry off", a_target->label, a_target->reason);
+				QueueRebuild();
+			}
+		}
+
+		// Reads, on one worker thread, the triangles of every Door-Navmesh target that hasn't been asked yet, one plugin file after the other
+		// (each opened once). The worker touches no game data: it gets copies, and each plugin's answers come back as one task on the main
+		// thread (ApplyNavFileResult). A failed read leaves the target waiting for its cell (the 0.8 way).
+		void StartNavFileReads()
+		{
+			struct Group
+			{
+				std::filesystem::path                   path;
+				std::string                             winner;
+				std::vector<NavmeshFile::Request>       requests;
+				std::vector<std::shared_ptr<NavTarget>> targets;
+			};
+			std::vector<Group> groups;
+			{
+				const std::scoped_lock lock{ g_navLock };
+				for (const auto& [key, target] : g_navTargets) {
+					if (target->fileState != 0 || target->state.load(std::memory_order_acquire) != kNavPending || target->owner.empty() || target->winnerPath.empty()) {
+						continue;
+					}
+					target->fileState = 1;
+					auto it = std::ranges::find_if(groups, [&](const Group& g) { return g.path == target->winnerPath; });
+					if (it == groups.end()) {
+						groups.push_back({ target->winnerPath, target->winner, {}, {} });
+						it = std::prev(groups.end());
+					}
+					it->requests.push_back({ target->owner, target->localId, target->triangle });
+					it->targets.push_back(target);
+				}
+			}
+			if (groups.empty()) {
+				return;
+			}
+			std::size_t count = 0;
+			for (const auto& g : groups) {
+				count += g.targets.size();
+			}
+			SKSE::log::info("Door-Navmesh: reading {} triangle(s) from {} plugin file(s) on a worker thread; entries stay on the cell-load path until each answer arrives", count, groups.size());
+			std::thread([groups = std::move(groups)]() mutable {
+				const auto started = std::chrono::steady_clock::now();
+				for (auto& group : groups) {
+					NavmeshFile::Report report;
+					try {
+						report = NavmeshFile::Read(group.path, group.requests);
+					} catch (const std::exception& e) {
+						report.error = e.what();
+						report.results.assign(group.requests.size(), NavmeshFile::Result{ NavmeshFile::Status::kReadFailed, std::string("exception: ") + e.what(), {}, 0, 0, 0.0 });
+					} catch (...) {
+						report.error = "unknown exception";
+						report.results.assign(group.requests.size(), NavmeshFile::Result{ NavmeshFile::Status::kReadFailed, "unknown exception", {}, 0, 0, 0.0 });
+					}
+					SKSE::log::info("Door-Navmesh: {}: {} triangle(s) read in {:.1f} ms (opening the plugin {:.1f} ms){}", group.winner, group.requests.size(), report.totalMilliseconds,
+						report.openMilliseconds, report.error.empty() ? "" : "; ERROR: " + report.error);
+					SKSE::GetTaskInterface()->AddTask([targets = std::move(group.targets), results = std::move(report.results)] {
+						for (std::size_t i = 0; i < targets.size() && i < results.size(); ++i) {
+							ApplyNavFileResult(targets[i], results[i]);
+						}
+					});
+				}
+				SKSE::log::info("Door-Navmesh: all plugin files read in {:.1f} ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+			}).detach();
+		}
+	}
+
 	namespace
 	{
 		// Checks every parsed entry (conditions, forms) and builds the rule set from them: for each door the first valid
@@ -1095,8 +1244,11 @@ namespace Game
 					if (entry.nav) {
 						if (entry.nav->state.load(std::memory_order_acquire) == kNavResolved) {
 							destName = std::format("navmesh {} triangle {}: {}", entry.nav->meshText, entry.nav->triangle, entry.nav->interior ? Name(entry.nav->interior) : Name(entry.nav->world));
+							if (!entry.nav->verified) {
+								set->navs.push_back(entry.nav);  // read from the plugin file: the loaded navmesh still has to confirm the winner
+							}
 						} else {
-							SKSE::log::info("{}: navmesh {} triangle {} (winner {}): its cell {} hasn't loaded yet, so the winner and the triangle can't be checked; the entry waits for it", label,
+							SKSE::log::info("{}: navmesh {} triangle {} (winner {}): its cell {} hasn't loaded yet, so the winner and the triangle can't be checked; the entry waits for the plugin file's answer or the cell", label,
 								entry.nav->meshText, entry.nav->triangle, entry.nav->winner,
 								entry.nav->interior ? Name(entry.nav->interior) : std::format("({}, {}) of {}", entry.nav->gridX, entry.nav->gridY, Name(entry.nav->world)));
 							destName = std::format("navmesh {} triangle {} (waiting for its cell to load)", entry.nav->meshText, entry.nav->triangle);
@@ -1125,7 +1277,8 @@ namespace Game
 			const std::scoped_lock lock{ g_setLock };
 			g_set = std::move(set);
 		}
-		return summary;
+		StartNavFileReads();
+			return summary;
 		}
 
 		std::vector<ParsedFile> ReadAll()
@@ -1282,14 +1435,15 @@ namespace Game
 			nav.approx = { active.nav->approx.x, active.nav->approx.y, active.nav->approx.z };
 			switch (active.nav->state.load(std::memory_order_acquire)) {
 			case kNavResolved:
-				nav.state = "resolved";
+				nav.state = active.nav->verified ? (active.nav->fromFile ? "resolved (read from the plugin file, confirmed by the loaded navmesh)" : "resolved (from the loaded navmesh)")
+				                                 : "resolved (read from the plugin file; the loaded navmesh will confirm it once its cell has loaded)";
 				nav.point = active.nav->centroid;
 				break;
 			case kNavFailed:
 				nav.state = "failed: " + active.nav->reason;
 				break;
 			default:
-				nav.state = "waiting for its cell to load";
+				nav.state = active.nav->fileState == 1 ? "waiting for the plugin file to be read" : "waiting for its cell to load";
 				break;
 			}
 			info.nav = std::move(nav);
@@ -1329,6 +1483,10 @@ namespace Game
 			return std::nullopt;
 		}
 
+		if (isPlayer && active.nav && !active.nav->verified) {
+			// 0.9: a triangle read from the plugin file is confirmed by the loaded navmesh as soon as its cell is in memory (main thread).
+			TryResolveNav(*active.nav, nullptr, true);
+		}
 		auto*                      interior = DestInterior(active);
 		auto*                      world = DestWorld(active);
 		RE::NiPoint3               position = PositionOf(active);
@@ -1347,7 +1505,7 @@ namespace Game
 				if (!isPlayer || state == kNavFailed) {
 					if (!active.nav->doorLogged.exchange(true)) {
 						SKSE::log::info("{}: door {}: navmesh {} triangle {} {}; door works normally this time", rule.Label(), Name(a_door), active.nav->meshText,
-							active.nav->triangle, state == kNavFailed ? "failed its checks" : "isn't resolved yet (its cell hasn't loaded)");
+							active.nav->triangle, state == kNavFailed ? "failed its checks" : "isn't resolved yet (not read from the plugin file yet, and its cell hasn't loaded)");
 					}
 					return std::nullopt;
 				}
@@ -1388,6 +1546,18 @@ namespace Game
 		}
 		decision.angle = { isPlayer ? Radians(rule.tiltDegrees) : 0.0f, 0.0f, heading };
 		decision.applyFacing = rule.ini;
+		if (rule.doorFacing && isPlayer) {
+			// 0.9: the heading is worked out at the end of the move, when the destination's cell is loaded (Placement::ApplyFacing). NPCs are
+			// not turned: their arrival runs on an AI thread before the cell is loaded, so they keep heading 0 as for any entry without an angle.
+			DoorFacingSpec spec;
+			spec.away = rule.doorFacing->away;
+			if (rule.doorFacing->door) {
+				spec.named = true;
+				spec.text = PatchFile::RefToken(*rule.doorFacing->door);
+				spec.door = ResolveDoor(*rule.doorFacing->door);
+			}
+			decision.doorFacing = std::move(spec);
+		}
 		if (g_settings.trace) {
 			SKSE::log::info("{} used door {}: {} -> {} ({:.1f}, {:.1f}, {:.1f}), placement {}", Name(a_actor), Name(a_door), rule.Label(),
 				decision.interior ? Name(decision.interior) : Name(decision.world), decision.position.x, decision.position.y, decision.position.z,
@@ -1767,9 +1937,10 @@ namespace Game
 					if (set && !set->navs.empty()) {
 						// 0.8: a Door-Navmesh entry whose navmesh is in the cell that has just loaded: read it now.
 						for (const auto& nav : set->navs) {
-							if (nav->state.load(std::memory_order_acquire) == kNavPending && IsCellOfTarget(*nav, a_event->cell)) {
+							if (!nav->verified && nav->state.load(std::memory_order_acquire) != kNavFailed && IsCellOfTarget(*nav, a_event->cell)) {
+								const bool wasWaiting = nav->state.load(std::memory_order_acquire) == kNavPending;
 								TryResolveNav(*nav, a_event->cell, true);
-								if (nav->state.load(std::memory_order_acquire) == kNavResolved) {
+								if (wasWaiting && nav->state.load(std::memory_order_acquire) == kNavResolved) {
 									for (const auto& [doorId, active] : set->byDoor) {
 										if (active.nav == nav) {
 											LogReturnDoor(*set, doorId, active);
@@ -2024,6 +2195,14 @@ namespace Game
 					world = Resolve<RE::TESWorldSpace>(*rule.world, live);
 				}
 			}
+			if (rule.doorFacing) {
+				e.facingWord = rule.doorFacing->away ? "door-away" : "door-facing";
+				if (rule.doorFacing->door) {
+					e.facingDoor = PatchFile::RefToken(*rule.doorFacing->door);
+					const auto doorId = ResolveDoor(*rule.doorFacing->door);
+					e.facingDoorKnown = doorId && RE::TESForm::LookupByID<RE::TESObjectREFR>(doorId);
+				}
+			}
 			if (interior) {
 				e.destInterior = interior->GetFormID();
 				e.destName = Label(interior);
@@ -2066,5 +2245,119 @@ namespace Game
 			}
 		}
 		return report;
+	}
+}
+
+// ---- 0.9: door-facing / door-away
+namespace Game
+{
+	DoorFacingResult ResolveDoorFacing(const DoorFacingSpec& a_spec, RE::TESObjectREFR* a_actor, const RE::NiPoint3& a_arrival)
+	{
+		DoorFacingResult out;
+		const char*      word = a_spec.away ? "door-away" : "door-facing";
+		const auto       finish = [&](bool a_found, std::string a_why) {
+            out.found = a_found;
+            out.why = std::move(a_why);
+            return out;
+        };
+		auto* cell = a_actor ? a_actor->GetParentCell() : nullptr;
+		if (!cell) {
+			SKSE::log::warn("{}: the player is not in a cell; heading 0", word);
+			return finish(false, "the player is not in a cell");
+		}
+		const auto spotOf = [](RE::TESObjectREFR* a_ref) {
+			Facing::DoorSpot spot;
+			spot.id = a_ref->GetFormID();
+			spot.x = a_ref->GetPositionX();
+			spot.y = a_ref->GetPositionY();
+			spot.z = a_ref->GetPositionZ();
+			spot.rotZ = a_ref->GetAngleZ();
+			return spot;
+		};
+		const auto usable = [](RE::TESObjectREFR* a_ref) { return a_ref && !a_ref->IsDeleted() && !a_ref->IsDisabled() && a_ref->GetParentCell(); };
+
+		Facing::DoorSpot spot;
+		if (a_spec.named) {
+			auto* ref = a_spec.door ? RE::TESForm::LookupByID<RE::TESObjectREFR>(a_spec.door) : nullptr;
+			if (!a_spec.door) {
+				const auto why = std::format("door {} isn't known (its plugin isn't loaded, or nothing matches)", a_spec.text);
+				SKSE::log::warn("{}: {}; heading 0", word, why);
+				return finish(false, why);
+			}
+			if (!usable(ref)) {
+				const auto why = std::format("door {:08X} ({}) isn't in memory, or is deleted or disabled", a_spec.door, a_spec.text);
+				SKSE::log::warn("{}: {}; heading 0", word, why);
+				return finish(false, why);
+			}
+			const auto* doorCell = ref->GetParentCell();
+			const bool  sameSpace = cell->IsInteriorCell() ? doorCell == cell : (!doorCell->IsInteriorCell() && doorCell->GetRuntimeData().worldSpace == cell->GetRuntimeData().worldSpace);
+			if (!sameSpace) {
+				const auto why = std::format("door {:08X} ({}) is in {}, not in the cell or worldspace the player arrived in ({})", a_spec.door, a_spec.text, Name(doorCell), Name(cell));
+				SKSE::log::warn("{}: {}; heading 0", word, why);
+				return finish(false, why);
+			}
+			spot = spotOf(ref);
+		} else {
+			// The cells that can hold a door near the arrival point: the player's own, and outdoors the persistent cell (load doors are
+			// usually persistent) and the eight cells around.
+			std::vector<RE::TESObjectCELL*> cells{ cell };
+			if (!cell->IsInteriorCell()) {
+				if (auto* world = cell->GetRuntimeData().worldSpace) {
+					cells.push_back(world->persistentCell);
+					for (int dx = -1; dx <= 1; ++dx) {
+						for (int dy = -1; dy <= 1; ++dy) {
+							cells.push_back(ExteriorCell(world, { a_arrival.x + static_cast<float>(dx) * ExteriorGrid::kCellSize, a_arrival.y + static_cast<float>(dy) * ExteriorGrid::kCellSize, 0.0f }));
+						}
+					}
+				}
+			}
+			std::erase(cells, nullptr);
+			std::ranges::sort(cells);
+			cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+
+			std::unordered_set<RE::FormID> ids;
+			// The door map (0.7) knows the load doors that stand in each of these cells ...
+			if (const auto map = CurrentDoorMap()) {
+				for (const auto& [id, rec] : map->doors) {
+					if (std::ranges::any_of(cells, [&](const RE::TESObjectCELL* c) { return c->GetFormID() == rec.cell; })) {
+						ids.insert(id);
+					}
+				}
+			}
+			// ... and the loaded cells' own references add any it doesn't (a door in a cell that wasn't loaded when it was built).
+			for (auto* c : cells) {
+				if (c == cell || c->IsAttached()) {
+					c->ForEachReference([&](RE::TESObjectREFR* a_ref) {
+						if (IsLoadDoor(a_ref)) {
+							ids.insert(a_ref->GetFormID());
+						}
+						return RE::BSContainer::ForEachResult::kContinue;
+					});
+				}
+			}
+			std::vector<Facing::DoorSpot> candidates;
+			for (const auto id : ids) {
+				if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(id); usable(ref) && IsLoadDoor(ref)) {
+					candidates.push_back(spotOf(ref));
+				}
+			}
+			const auto nearest = Facing::Nearest(candidates, a_arrival.x, a_arrival.y, a_arrival.z);
+			if (!nearest) {
+				const auto why = std::format("no load door within {:.0f} units of the arrival point ({:.1f}, {:.1f}, {:.1f}) in {} ({} candidate(s))", Facing::kNearestDoorRange, a_arrival.x, a_arrival.y,
+					a_arrival.z, Name(cell), candidates.size());
+				SKSE::log::warn("{}: {}; heading 0", word, why);
+				return finish(false, why);
+			}
+			spot = candidates[*nearest];
+		}
+
+		out.door = spot.id;
+		out.heading = Facing::Heading(a_spec.away, spot.x, spot.y, spot.rotZ, a_arrival.x, a_arrival.y);
+		out.distance = std::sqrt((spot.x - a_arrival.x) * (spot.x - a_arrival.x) + (spot.y - a_arrival.y) * (spot.y - a_arrival.y) + (spot.z - a_arrival.z) * (spot.z - a_arrival.z));
+		out.found = true;
+		SKSE::log::info("{}: door {} ({:08X}{}), {:.0f} units from the arrival point ({:.1f}, {:.1f}, {:.1f}), rotation z {:.1f} degrees -> heading {:.1f} degrees ({} the door)", word,
+			Name(RE::TESForm::LookupByID(spot.id)), spot.id, a_spec.named ? ", named" : ", nearest", out.distance, a_arrival.x, a_arrival.y, a_arrival.z, spot.rotZ * 180.0f / Facing::kPi,
+			out.heading * 180.0f / Facing::kPi, a_spec.away ? "away from" : "facing");
+		return out;
 	}
 }

@@ -112,7 +112,7 @@ Door-Conditional = {
 | `<door>` | `0x<hex>~<plugin file>`: the form ID relative to the plugin that defines the door reference (an ESL plugin uses its `0x000`-`0xFFF` IDs), or `edid:<editor id>~<plugin file>` (reference editor IDs only exist in game with po3's Tweaks). Must be a load door. |
 | `<x>\|<y>\|<z>` | The arrival point (numbers). |
 | `<destination cell>` | The same two forms, naming an interior cell or a worldspace. An interior cell sends the actor into that interior; a worldspace sends it outside, to the cell at the position. An exterior cell is accepted too (it means its worldspace). The game creates an exterior cell only when its area loads, so DoorRedirect asks the game for it when the rules are read (at start and on `dr reload`), at the grid of the entry's position: the cell must be at that position, in a worldspace defined by the cell's plugin or its masters. If it is found the entry works from the first use. If not (the position is outside that cell, or no such cell), the entry waits for the area to load and the door works normally until then; the log says which. Naming the worldspace is still the simplest, and `dr write-patch` writes it for an exterior destination. |
-| `<angle>` | Optional. Facing: a number in degrees (world heading, clockwise from north as the CK and `player.getangle z` show it: 0 north, 90 east), or a compass letter `N NE E SE S SW W NW` (any case). A letter means what the player's compass shows, so indoors it is relative to the cell's north marker. Default 0. |
+| `<angle>` | Optional. Facing: a number in degrees (world heading, clockwise from north as the CK and `player.getangle z` show it: 0 north, 90 east), or a compass letter `N NE E SE S SW W NW` (any case). A letter means what the player's compass shows, so indoors it is relative to the cell's north marker. (0.9) Or `door-away` / `door-facing`, optionally with a door (`door-away:0x16072~Skyrim.esm`): see "Door-facing angles" below. Default 0. |
 | `<tilt>` | Optional. View tilt in degrees as `player.getangle x` prints it (negative looks up). Default 0 (level). Player only. |
 | `<placement>` | Optional: `navmesh` (default), `exact`, `ground` or `safe`, as in the table below. |
 
@@ -144,6 +144,29 @@ isn't one of the four condition kinds starts the normal entry.
 A bad entry is skipped and logged (file, line, reason); the entries around it still work. Patch entries apply to the
 player and to NPCs unless `who:` says otherwise.
 
+### Door-facing angles (0.9)
+
+The `<angle>` of a `Door`, `Door-Conditional` or `Door-Navmesh` entry can be `door-away` or `door-facing`, so the player arrives looking exactly
+perpendicular to a door instead of along a heading you had to measure:
+
+| angle | the player faces |
+|---|---|
+| `door-away` | away from the door, as if they had just walked out of it |
+| `door-facing` | the door |
+| `door-away:<door>` / `door-facing:<door>` | the same, for the named door: `0x<hex>~<plugin>` or `edid:<editor id>~<plugin>` as for the entry's own door |
+
+- **Which door:** the named one; else the **nearest load door** to the arrival point, within 1024 units, in the cell the player arrives in (outdoors also the
+  world's persistent cell and the eight cells around). It uses the door map that `dr check` builds and the loaded cell's own references. No door found:
+  facing 0, one line in the log, and `dr check` notes it where it can tell (the named door isn't in memory; the destination interior has no load door).
+- **Direction:** the door's plane is perpendicular to the door reference's rotation `z`, so the plane's normal is `(sin z, cos z)` or its opposite. For `door-away`
+  the normal that points from the door to the arrival point is used (so the model's own orientation doesn't matter) and the heading is that normal's
+  compass heading, clockwise from north; `door-facing` is the opposite heading. An arrival exactly on the door's plane uses the model's own +Y.
+- **When:** at the end of the player's move, once the destination's cell is loaded, from where the player then stands. For a `Door-Navmesh` entry whose
+  triangle was not known yet it waits until the player has been moved to the triangle. **NPCs are not turned:** they arrive on an AI thread before the
+  cell is loaded, so they keep the heading they always had (0), as with an entry that has no angle.
+- Only patch files take it; the JSON rules' `angle` stays a number. The tilt field still works.
+- `dr set-facing door-away|door-facing|<degrees>|<letter>|current` sets the angle of the entry being built (see the commands below).
+
 ### Door-Navmesh (0.8): a destination from a navmesh triangle
 
 Writing a patch by hand is easier when the destination is a navmesh triangle: no x, y, z, no cell, no rotation maths.
@@ -172,10 +195,21 @@ What it does:
   navmesh from the start. The navmesh must be listed in the winning NAVI, and both its plugin and the `winner:` plugin must be loaded.
 - The arrival point is the **centroid** of the triangle (the mean of its three corners, height included). Then the placement applies as usual
   (`navmesh`, the default, is the game's snap from that point, which leaves a point on the navmesh alone).
-- The triangles of a navmesh are only in memory once its cell has loaded, so the entry is *pending* until then. At that moment DoorRedirect checks
-  the winner (`navmesh 0x.. is overridden by X.esp (winner must be Y.esp); its triangles may be renumbered`), that the triangle exists (`navmesh 0x.. has N
-  triangles; triangle M doesn't exist`) and is not deleted, and caches the point for the rest of the game. A failed check logs the reason, turns the entry off
-  for the session (`dr check` reports it as a problem) and the door's next entry is used instead; `dr reload` tries again.
+- (0.9) The triangle is read **from the plugin file at start**: when the game's data has loaded (and on `dr reload`) a worker thread opens each `winner:`
+  plugin once (from `Data\<plugin>`, so it also works under Mod Organizer 2's virtual file system), reads the navmesh's record (its vertices and triangles) with
+  [skqe](https://github.com/cecell/skyrim-query-engine), the plugin reader linked into the DLL, and gives the answer back to the game's main thread. It takes
+  a fraction of a second (about 0.13 s to open `Skyrim.esm`, a few ms per navmesh; the log has the times); the game doesn't wait for it, and until the answer
+  arrives the entry waits as in 0.8. Nothing extra is installed: the one piece of skqe's catalog this needs is built into the DLL.
+  - The record must be in the `winner:` plugin (as its own record or an override). If it isn't there, is deleted there, the triangle doesn't exist, is deleted, or
+    points at a vertex that isn't there, the entry is invalid with the reason (`dr check` reports it as a problem, the door's next entry is used).
+  - If the file can't be read (missing, damaged, a navmesh given by editor ID), the 0.8 way is used: see the next point.
+  - The file can't tell which plugin wins in this load order, so when the navmesh's cell loads DoorRedirect still checks the game's own navmesh: its last
+    source file must be the `winner:` plugin (`navmesh 0x.. is overridden by X.esp (winner must be Y.esp); its triangles may be renumbered`), else the entry is
+    turned off for the session and the door's next entry is used (a warning in the log). It also compares the centroids and warns if they differ.
+- Without the file (the read failed, or its answer hasn't come yet) the triangles of a navmesh are only in memory once its cell has loaded, so the entry is *pending*
+  until then. At that moment DoorRedirect checks the winner, that the triangle exists (`navmesh 0x.. has N triangles; triangle M doesn't exist`) and is not
+  deleted, and caches the point for the rest of the game. A failed check logs the reason, turns the entry off for the session (`dr check` reports it as a problem)
+  and the door's next entry is used instead; `dr reload` tries again.
 - While pending: **NPCs** use the door normally (logged once). The **player** is sent to the navmesh's cell at the navmesh's approximate location from
   the navigation data, and moved to the triangle's centroid once that cell has loaded (at the end of the move, or when the cell reports it has loaded).
   The planner, the travel estimates and the door prompt ignore a pending entry, as they do a pending exterior cell.
@@ -220,6 +254,7 @@ the game (loading a save keeps it). To build a patch entry:
 | `dr deregister-door` / `dr dereg-door` | Forget the door (run it twice to confirm). |
 | `dr tp-to-door` | Go back to where you stood when you ran `dr add-door`. |
 | `dr set-destination [force]` (`set-dest`) | Register where you stand (cell, position, facing, tilt). Refuses a spot more than 100 units above the ground (run it again to take the recommended z instead) or off the navmesh, unless `force` is given. A forced destination is written with placement `exact`. |
+| `dr set-facing door-away\|door-facing\|<degrees>\|<letter>\|current` | (0.9) The angle of the entry being built (needs a registered destination; `set-destination` starts with your heading): `door-away` / `door-facing` (also `door-away:<door token>`) are worked out on arrival, a number is degrees, `N`...`NW` a compass letter, `current` your heading and tilt now. `dr print-dest` and `dr status` show it, `dr write-patch` writes it. |
 | `dr conflicts [<door>]` (aliases `conflict`, `check-conflict`, `check-conflicts`, `conflict-check`, `conflict-checks`) | List every patch file that has entries for a door, with the number of entries: the door given (`0x<hex>~<plugin>` or `edid:<edid>~<plugin>`), else the selected one, else (nothing selected) the next load door you use (you go back to where you stood, nothing is registered; `dr cancel` stops waiting). Only one of this and `dr add-door` can be waiting at a time. |
 | `dr open-file <name>` / `dr open-file --<n>--` | Open the patch file in your default editor. |
 | `dr navm-check` | Is this position on a navmesh triangle (and how far away is the nearest one)? (0.8) On a triangle it also prints `navmesh 0x..~X.esm triangle N (winner: Y.esp)` and the fields to paste into a `Door-Navmesh` entry. |
@@ -460,6 +495,12 @@ only; they change nothing.
 
 The log is `Documents\My Games\Skyrim Special Edition\SKSE\DoorRedirect.log`. Every rule file problem is reported
 there with the file and rule number.
+
+## Third-party code (0.9)
+
+The DLL contains [skqe](https://github.com/cecell/skyrim-query-engine) (GPL-3.0, commit a4a20bf = release 0.98) and what it is built on: bsa-reader and beth-asset-metadata
+(GPL-3.0) and SQLite (public domain). DoorRedirect is GPL-3.0 too. Only skqe's plugin reader and its NAVM/NVNM pattern are used, and that one pattern is copied from skqe's
+catalog at build time; no file of skqe's is needed at run time. This made the DLL about 1.2 MB larger.
 
 ## Limits
 

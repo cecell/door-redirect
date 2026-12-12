@@ -4,7 +4,9 @@
 #include "Condition.h"
 #include "Crc32.h"
 #include "ExteriorGrid.h"
+#include "Facing.h"
 #include "GameSupport.h"
+#include "NavmeshFile.h"
 #include "PatchFile.h"
 #include "PlannerGuard.h"
 #include "Rules.h"
@@ -1247,6 +1249,199 @@ int main()
 			"search: 1.6.1170's eight late sites are 7 lower");
 		Check(SearchOffset(v16, 0x31D) == 0x316, "search: the shift starts at +0x31D");
 		Check(!SearchOffset({ 1, 6, 1179, 0 }, 0xBB) && !SearchOffset({ 1, 5, 97, 0 }, 0xBB), "search: an unsupported version has no offsets");
+	}
+
+	// --- 0.9: door-facing / door-away: parsing.
+	{
+		const auto one = [](std::string_view a_text) { return PatchFile::Parse(a_text, "face_DOOR.ini"); };
+		const auto word = PatchFile::ParseDoorFacing("door-away");
+		Check(word.isDoorFacing && word.value && word.value->away && !word.value->door, "facing: door-away alone");
+		const auto facing = PatchFile::ParseDoorFacing("  DOOR-Facing ");
+		Check(facing.isDoorFacing && facing.value && !facing.value->away && !facing.value->door, "facing: door-facing, any case, spaces trimmed");
+		const auto named = PatchFile::ParseDoorFacing("door-facing:0x16072~Skyrim.esm");
+		Check(named.value && !named.value->away && named.value->door && named.value->door->localId == 0x16072 && named.value->door->plugin == "Skyrim.esm", "facing: door-facing:<door token>");
+		const auto edid = PatchFile::ParseDoorFacing("door-away: edid:MyDoor~A.esp ");
+		Check(edid.value && edid.value->away && edid.value->door && edid.value->door->IsEditorId() && edid.value->door->editorId == "MyDoor", "facing: door-away with an editor ID door and spaces");
+		const auto bad = PatchFile::ParseDoorFacing("door-away:bogus");
+		Check(bad.isDoorFacing && !bad.value && bad.error.find("door-away") != std::string::npos && bad.error.find("bogus") != std::string::npos, "facing: a bad door token is an error that names it");
+		Check(!PatchFile::ParseDoorFacing("door-awayX").isDoorFacing && !PatchFile::ParseDoorFacing("door").isDoorFacing && !PatchFile::ParseDoorFacing("90").isDoorFacing &&
+				  !PatchFile::ParseDoorFacing("NE").isDoorFacing && !PatchFile::ParseDoorFacing("").isDoorFacing,
+			"facing: other angle values are not door-facing");
+		const auto empty = PatchFile::ParseDoorFacing("door-away:");
+		Check(empty.isDoorFacing && !empty.value, "facing: door-away: with nothing after the colon is an error");
+		Check(PatchFile::FormatDoorFacing(*word.value) == "door-away" && PatchFile::FormatDoorFacing(*named.value) == "door-facing:0x16072~Skyrim.esm" &&
+				  PatchFile::FormatDoorFacing(*edid.value) == "door-away:edid:MyDoor~A.esp",
+			"facing: FormatDoorFacing writes what ParseDoorFacing reads");
+
+		// In a Door entry, the angle slot (field 6), also when it carries a :token (which looks like a named field).
+		auto r = one("Door = 0x1~A.esm|1|2|3|0x2~A.esm|door-away\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].doorFacing && r.rules[0].doorFacing->away && !r.rules[0].doorFacing->door && !r.rules[0].angleDegrees && !r.rules[0].compassDegrees,
+			"facing: Door with door-away as the angle");
+		r = one("Door = 0x1~A.esm|1|2|3|0x2~A.esm|door-facing:0x16072~Skyrim.esm|-5|safe|who:player|prompt:In\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].doorFacing && !r.rules[0].doorFacing->away && r.rules[0].doorFacing->door && r.rules[0].doorFacing->door->localId == 0x16072 &&
+				  r.rules[0].tiltDegrees == -5.0f && r.rules[0].placement == Rules::Placement::kSafe && r.rules[0].who == Rules::Who::kPlayer && r.rules[0].prompt && *r.rules[0].prompt == "In",
+			"facing: Door with a named door, tilt, placement and named fields after it");
+		r = one("Door-Conditional = IS:A.esp|0x1~A.esm|1|2|3|0x2~A.esm|door-away:0x9~B.esm\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].doorFacing && r.rules[0].doorFacing->door && r.rules[0].doorFacing->door->plugin == "B.esm", "facing: Door-Conditional with a named door");
+		r = one("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp|door-away\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].doorFacing && r.rules[0].doorFacing->away && r.rules[0].navmesh, "facing: Door-Navmesh with door-away");
+		r = one("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp|door-facing:0x5~A.esm|0|exact|who:npcs\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].doorFacing && r.rules[0].doorFacing->door && r.rules[0].placement == Rules::Placement::kExact && r.rules[0].who == Rules::Who::kNpcs,
+			"facing: Door-Navmesh with a named door, tilt, placement and who");
+		r = one("Door = 0x1~A.esm|1|2|3|0x2~A.esm|door-away:nonsense\n");
+		Check(r.rules.empty() && r.errors.size() == 1 && r.errors[0].find("door-away") != std::string::npos && r.errors[0].find("nonsense") != std::string::npos, "facing: a bad door token in an entry is reported as one");
+		r = one("Door = 0x1~A.esm|1|2|3|0x2~A.esm|nope\n");
+		Check(r.rules.empty() && r.errors.size() == 1 && r.errors[0].find("door-facing or door-away") != std::string::npos, "facing: the angle error lists the new values");
+		r = one("Door = 0x1~A.esm|1|2|3|0x2~A.esm|90|0|navmesh|door-away:0x9~B.esm\n");
+		Check(r.rules.empty() && r.errors.size() == 1, "facing: a door-away anywhere but the angle slot is an error");
+
+		// What `dr set-facing` writes is read back.
+		PatchFile::EntryFields fields;
+		fields.door = "0x1~A.esm";
+		fields.cell = "0x2~A.esm";
+		fields.angleText = "door-away:0x16072~Skyrim.esm";
+		const auto line = PatchFile::FormatEntry(fields);
+		Check(line.find("|door-away:0x16072~Skyrim.esm|0.00|navmesh") != std::string::npos, "facing: FormatEntry writes the angle text");
+		r = one(line + "\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].doorFacing && r.rules[0].doorFacing->away && r.rules[0].doorFacing->door && r.rules[0].doorFacing->door->localId == 0x16072, "facing: and it reads back");
+		fields.angleText = "NE";
+		r = one(PatchFile::FormatEntry(fields) + "\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].compassDegrees && *r.rules[0].compassDegrees == 45.0f && !r.rules[0].doorFacing, "facing: a compass letter is written and read the same way");
+	}
+
+	// --- 0.9: door-facing / door-away: the normal and the heading.
+	{
+		constexpr float pi = Facing::kPi;
+		const auto near = [](float a, float b) { return std::abs(a - b) < 1e-4f; };
+		const auto deg = [](float r) { return r * 180.0f / Facing::kPi; };
+		Check(near(Facing::Normalize(-pi / 2.0f), 1.5f * pi) && near(Facing::Normalize(2.0f * pi), 0.0f) && near(Facing::Normalize(7.0f), 7.0f - 2.0f * pi) && Facing::Normalize(std::numeric_limits<float>::quiet_NaN()) == 0.0f,
+			"facing: headings are brought into 0..2 pi");
+		const auto n0 = Facing::NormalOf(0.0f), n90 = Facing::NormalOf(pi / 2.0f);
+		Check(near(n0.x, 0.0f) && near(n0.y, 1.0f) && near(n90.x, 1.0f) && near(n90.y, 0.0f), "facing: the normal is (sin z, cos z): rotation 0 faces north, 90 degrees east");
+
+		// Door at the origin, rotation 0: its plane runs east-west, its normal is north/south.
+		Check(near(deg(Facing::AwayHeading(0, 0, 0.0f, 0, 100)), 0.0f), "facing: rotation 0, arrival north of the door: away = north (0)");
+		Check(near(deg(Facing::AwayHeading(0, 0, 0.0f, 0, -100)), 180.0f), "facing: rotation 0, arrival south of the door: away = south (180)");
+		Check(near(deg(Facing::FacingHeading(0, 0, 0.0f, 0, 100)), 180.0f) && near(deg(Facing::FacingHeading(0, 0, 0.0f, 0, -100)), 0.0f), "facing: door-facing is the opposite heading");
+		// Rotation 90: the plane runs north-south, the normal is east/west.
+		Check(near(deg(Facing::AwayHeading(0, 0, pi / 2.0f, 50, 3)), 90.0f) && near(deg(Facing::AwayHeading(0, 0, pi / 2.0f, -50, 3)), 270.0f), "facing: rotation 90: away is east when you arrive east, west when west");
+		// Rotation 180 (the model turned round): the same plane, the same answer as rotation 0.
+		Check(near(deg(Facing::AwayHeading(0, 0, pi, 0, 100)), 0.0f) && near(deg(Facing::AwayHeading(0, 0, pi, 0, -100)), 180.0f), "facing: rotation 180 gives the same away heading as 0 (the model's orientation doesn't matter)");
+		Check(near(deg(Facing::AwayHeading(0, 0, -pi / 2.0f, 50, 0)), 90.0f) && near(deg(Facing::AwayHeading(0, 0, 3.0f * pi / 2.0f, 50, 0)), 90.0f), "facing: negative rotations and rotations over 2 pi work");
+		// Rotation 45: the normal is north-east/south-west.
+		Check(near(deg(Facing::AwayHeading(0, 0, pi / 4.0f, 30, 40)), 45.0f) && near(deg(Facing::AwayHeading(0, 0, pi / 4.0f, -30, -40)), 225.0f), "facing: rotation 45: away is north-east or south-west");
+		// The arrival point need not be on the normal: only its side of the plane counts, and the door's own position is the origin of the test.
+		Check(near(deg(Facing::AwayHeading(1000, 2000, 0.0f, 1100, 2001)), 0.0f) && near(deg(Facing::AwayHeading(1000, 2000, 0.0f, 900, 1999)), 180.0f),
+			"facing: sideways offset doesn't change the side; the door's position is the origin");
+		Check(near(deg(Facing::AwayHeading(-1000, -2000, pi / 2.0f, -1100, -2000)), 270.0f), "facing: a door at negative coordinates");
+		// Exactly on the plane (or at the door): the model's own +Y.
+		Check(near(deg(Facing::AwayHeading(0, 0, 0.0f, 100, 0)), 0.0f) && near(deg(Facing::AwayHeading(5, 5, pi / 2.0f, 5, 5)), 90.0f), "facing: arrival on the plane takes the model's +Y");
+		Check(Facing::Heading(true, 0, 0, 0.0f, 0, 10) == Facing::AwayHeading(0, 0, 0.0f, 0, 10) && Facing::Heading(false, 0, 0, 0.0f, 0, 10) == Facing::FacingHeading(0, 0, 0.0f, 0, 10), "facing: Heading picks away or facing");
+		// A typical interior door: rotation 270 degrees, the player arrives 90 units in front of it (west of it).
+		Check(near(deg(Facing::AwayHeading(100, 100, 3.0f * pi / 2.0f, 10, 100)), 270.0f) && near(deg(Facing::FacingHeading(100, 100, 3.0f * pi / 2.0f, 10, 100)), 90.0f), "facing: rotation 270, arrival west of the door");
+
+		// The nearest door within 1024 units.
+		const std::vector<Facing::DoorSpot> doors{ { 7, 500, 0, 0, 0 }, { 3, -300, 0, 0, 0 }, { 9, 0, 2000, 0, 0 }, { 4, 300, 0, 0, 0 } };
+		const auto pick = Facing::Nearest(doors, 0, 0, 0);
+		Check(pick && doors[*pick].id == 3, "facing: the nearest door, and a tie goes to the lower form ID (3 and 4 both 300 away)");
+		const auto none = Facing::Nearest(doors, 0, -5000, 0);
+		Check(!none, "facing: no door within 1024 units");
+		Check(!Facing::Nearest({}, 0, 0, 0) && Facing::Nearest(doors, 0, 2500, 0) && !Facing::Nearest(doors, 0, 2500, 0, 100.0f), "facing: empty list; a custom range");
+		const std::vector<Facing::DoorSpot> far{ { 1, 1024, 0, 0, 0 }, { 2, 1025, 0, 0, 0 } };
+		Check(Facing::Nearest(far, 0, 0, 0) == std::optional<std::size_t>(0), "facing: exactly 1024 units counts, 1025 doesn't");
+		const std::vector<Facing::DoorSpot> tall{ { 1, 0, 0, 900, 0 }, { 2, 400, 0, 0, 0 } };
+		Check(Facing::Nearest(tall, 0, 0, 0) == std::optional<std::size_t>(1), "facing: distance is in 3D (a door 900 up is farther than one 400 aside)");
+	}
+
+	// --- 0.9: Door-Navmesh triangles from a plugin file (skqe reads a hand-built plugin held in memory).
+	{
+		// A minimal plugin: TES4 (HEDR, one master) and top-level NAVM records. The bytes are built here; reading them is skqe's.
+		const auto u16 = [](std::vector<std::uint8_t>& o, std::uint32_t v) { o.push_back(static_cast<std::uint8_t>(v)); o.push_back(static_cast<std::uint8_t>(v >> 8)); };
+		const auto u32 = [&](std::vector<std::uint8_t>& o, std::uint32_t v) { u16(o, v & 0xFFFF); u16(o, v >> 16); };
+		const auto f32 = [&](std::vector<std::uint8_t>& o, float f) { std::uint32_t v; std::memcpy(&v, &f, 4); u32(o, v); };
+		const auto text = [](std::vector<std::uint8_t>& o, std::string_view s) { o.insert(o.end(), s.begin(), s.end()); };
+		const auto sub = [&](std::vector<std::uint8_t>& o, std::string_view sig, const std::vector<std::uint8_t>& data) { text(o, sig); u16(o, static_cast<std::uint32_t>(data.size())); o.insert(o.end(), data.begin(), data.end()); };
+		const auto record = [&](std::vector<std::uint8_t>& o, std::string_view type, std::uint32_t flags, std::uint32_t id, const std::vector<std::uint8_t>& body) {
+			text(o, type); u32(o, static_cast<std::uint32_t>(body.size())); u32(o, flags); u32(o, id); u32(o, 0); u16(o, 44); u16(o, 0); o.insert(o.end(), body.begin(), body.end());
+		};
+		struct Tri { std::uint32_t v0, v1, v2, flags; };
+		const auto nvnm = [&](const std::vector<std::array<float, 3>>& vertices, const std::vector<Tri>& triangles) {
+			std::vector<std::uint8_t> d;
+			u32(d, 12); u32(d, 0); u32(d, 0); u32(d, 0x0001A2B3);  // version, crc, world 0, parent cell
+			u32(d, static_cast<std::uint32_t>(vertices.size()));
+			for (const auto& v : vertices) { f32(d, v[0]); f32(d, v[1]); f32(d, v[2]); }
+			u32(d, static_cast<std::uint32_t>(triangles.size()));
+			for (const auto& t : triangles) { u16(d, t.v0); u16(d, t.v1); u16(d, t.v2); u16(d, 0xFFFF); u16(d, 0xFFFF); u16(d, 0xFFFF); u32(d, t.flags); }
+			u32(d, 0); u32(d, 0); u32(d, 0);  // edge links, door links, cover triangles
+			u32(d, 4); f32(d, 1000.0f); f32(d, 1000.0f);  // divisor, grid size
+			for (int i = 0; i < 6; ++i) f32(d, static_cast<float>(i));  // bounds
+			std::vector<std::uint8_t> out;
+			sub(out, "NVNM", d);
+			return out;
+		};
+		std::vector<std::uint8_t> file;
+		{
+			std::vector<std::uint8_t> header, hedr, mast, data;
+			f32(hedr, 1.7f); u32(hedr, 3); u32(hedr, 0x801);
+			sub(header, "HEDR", hedr);
+			text(mast, "Skyrim.esm"); mast.push_back(0);
+			sub(header, "MAST", mast);
+			u32(data, 0); u32(data, 0);
+			sub(header, "DATA", data);
+			record(file, "TES4", 0, 0, header);
+		}
+		const std::vector<std::array<float, 3>> vertices{ { 0, 0, 0 }, { 30, 0, 0 }, { 0, 60, 90 }, { 100, 100, 100 } };
+		// 0x01000800: the plugin's own navmesh (master Skyrim.esm is index 0, itself is index 1); 0x0009CB6A: an override of Skyrim.esm's.
+		record(file, "NAVM", 0, 0x01000800, nvnm(vertices, { { 0, 1, 2, 0 }, { 1, 2, 3, 0 }, { 0, 1, 3, 0x08 }, { 0, 1, 9, 0 } }));
+		record(file, "NAVM", 0, 0x0009CB6A, nvnm(vertices, { { 0, 1, 2, 0 } }));
+		record(file, "NAVM", 0x20, 0x0009CB6B, nvnm(vertices, { { 0, 1, 2, 0 } }));  // deleted
+		const std::string name = "T.esp";
+		const auto read = [&](std::string_view owner, std::uint32_t local, std::uint32_t triangle) {
+			return NavmeshFile::ReadMemory(file.data(), file.size(), name, { { std::string(owner), local, triangle } });
+		};
+		auto rep = read("T.esp", 0x800, 0);
+		Check(rep.error.empty() && rep.results.size() == 1 && rep.results[0].status == NavmeshFile::Status::kOk && std::abs(rep.results[0].centroid[0] - 10.0f) < 1e-4f &&
+				  std::abs(rep.results[0].centroid[1] - 20.0f) < 1e-4f && std::abs(rep.results[0].centroid[2] - 30.0f) < 1e-4f && rep.results[0].triangleCount == 4 && rep.results[0].vertexCount == 4,
+			"navfile: the centroid of triangle 0 of the plugin's own navmesh");
+		rep = read("T.esp", 0x800, 1);
+		Check(rep.results[0].status == NavmeshFile::Status::kOk && std::abs(rep.results[0].centroid[0] - 130.0f / 3.0f) < 1e-3f && std::abs(rep.results[0].centroid[2] - 190.0f / 3.0f) < 1e-3f, "navfile: triangle 1");
+		rep = read("Skyrim.esm", 0x9CB6A, 0);
+		Check(rep.results[0].status == NavmeshFile::Status::kOk && std::abs(rep.results[0].centroid[1] - 20.0f) < 1e-4f, "navfile: an override of a master's navmesh is found through the master index");
+		rep = read("t.ESP", 0x800, 0);
+		Check(rep.results[0].status == NavmeshFile::Status::kOk, "navfile: plugin names compare without case");
+		rep = read("T.esp", 0x800, 2);
+		Check(rep.results[0].status == NavmeshFile::Status::kBadTriangle && rep.results[0].reason.find("deleted") != std::string::npos, "navfile: a deleted triangle is refused");
+		rep = read("T.esp", 0x800, 3);
+		Check(rep.results[0].status == NavmeshFile::Status::kBadTriangle && rep.results[0].reason.find("vertex") != std::string::npos, "navfile: a triangle with a missing vertex is refused");
+		rep = read("T.esp", 0x800, 4);
+		Check(rep.results[0].status == NavmeshFile::Status::kBadTriangle && rep.results[0].reason.find("4 triangles") != std::string::npos && rep.results[0].reason.find("T.esp") != std::string::npos,
+			"navfile: a triangle past the end is refused, naming the count and the plugin");
+		rep = read("T.esp", 0x801, 0);
+		Check(rep.results[0].status == NavmeshFile::Status::kNoRecord, "navfile: no record of that form in the plugin");
+		rep = read("Skyrim.esm", 0x9CB6B, 0);
+		Check(rep.results[0].status == NavmeshFile::Status::kNoRecord && rep.results[0].reason.find("deleted") != std::string::npos, "navfile: a deleted record is refused");
+		rep = read("Other.esm", 0x800, 0);
+		Check(rep.results[0].status == NavmeshFile::Status::kNoRecord && rep.results[0].reason.find("Other.esm") != std::string::npos, "navfile: an owner the plugin doesn't list as a master (and isn't) has no record");
+		{
+			const auto several = NavmeshFile::ReadMemory(file.data(), file.size(), name, { { "T.esp", 0x800, 0 }, { "T.esp", 0x800, 99 }, { "Skyrim.esm", 0x9CB6A, 0 } });
+			Check(several.results.size() == 3 && several.results[0].status == NavmeshFile::Status::kOk && several.results[1].status == NavmeshFile::Status::kBadTriangle &&
+					  several.results[2].status == NavmeshFile::Status::kOk,
+				"navfile: several requests, one open, answered in order");
+		}
+		const std::uint8_t junk[40] = { 'n', 'o', 't', 'a', 'p', 'l', 'u', 'g', 'i', 'n' };
+		const auto broken = NavmeshFile::ReadMemory(junk, sizeof(junk), "J.esp", { { "J.esp", 1, 0 } });
+		Check(!broken.error.empty() && broken.results.size() == 1 && broken.results[0].status == NavmeshFile::Status::kReadFailed, "navfile: a file that isn't a plugin is a failed read, not an invalid entry");
+		const auto missing = NavmeshFile::Read("C:/definitely/not/here/Nothing.esp", { { "Nothing.esp", 1, 0 } });
+		Check(!missing.error.empty() && missing.results[0].status == NavmeshFile::Status::kReadFailed, "navfile: a missing file is a failed read");
+
+		// The part without a file.
+		const std::vector<std::array<float, 3>> v{ { 0, 0, 0 }, { 3, 0, 0 }, { 0, 3, 3 } };
+		const std::vector<std::array<std::uint32_t, 4>> t{ { 0, 1, 2, 0 }, { 0, 1, 7, 0 }, { 0, 1, 2, NavmeshFile::kTriangleDeleted } };
+		const auto c = NavmeshFile::CentroidOf(v, t, 0);
+		Check(c.status == NavmeshFile::Status::kOk && c.centroid[0] == 1.0f && c.centroid[1] == 1.0f && c.centroid[2] == 1.0f, "navfile: CentroidOf the unit-ish triangle");
+		Check(NavmeshFile::CentroidOf(v, t, 1).status == NavmeshFile::Status::kBadTriangle && NavmeshFile::CentroidOf(v, t, 2).status == NavmeshFile::Status::kBadTriangle &&
+				  NavmeshFile::CentroidOf(v, t, 3).status == NavmeshFile::Status::kBadTriangle,
+			"navfile: CentroidOf refuses a bad vertex, a deleted triangle and a missing one");
 	}
 
 	std::cout << std::format("{} checks, {} failed\n", g_checks, g_failures);

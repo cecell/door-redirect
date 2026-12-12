@@ -354,12 +354,19 @@ namespace Placement
 		std::optional<std::chrono::steady_clock::time_point> g_playerNavSince;
 		constexpr auto                                       kNavWaitLimit = std::chrono::seconds(120);
 		std::optional<Game::Decision> g_playerFacing;  // main thread only: heading and tilt to set when the move is over
+		// 0.9: a door-facing / door-away arrival at a Door-Navmesh triangle whose cell wasn't loaded at the end of the move: the player is
+		// still at the stand-in, so the heading waits until the move to the triangle is done (or is given up).
+		bool g_facingWaitsForNav{ false };
 
 		// The heading/tilt of a patch-file entry, once the destination cell is loaded (a compass letter needs its north).
 		void ApplyFacing(RE::PlayerCharacter* a_player, const Game::Decision& a_decision)
 		{
 			float heading = a_decision.angle.z;
-			if (a_decision.compassDegrees) {
+			if (a_decision.doorFacing) {
+				// 0.9: perpendicular to a door's plane, from where the player stands now (the move is over); heading 0 when no door is found.
+				const auto result = Game::ResolveDoorFacing(*a_decision.doorFacing, a_player, a_player->GetPosition());
+				heading = result.found ? result.heading : 0.0f;
+			} else if (a_decision.compassDegrees) {
 				heading = *a_decision.compassDegrees * 3.14159265358979323846f / 180.0f + Game::NorthRotation(a_player->GetParentCell());
 			}
 			const float tilt = a_decision.angle.x;
@@ -539,11 +546,12 @@ namespace Placement
 								g_playerNav.reset();
 								g_playerNavSince.reset();
 							} else {
+								g_facingWaitsForNav = g_playerFacing && g_playerFacing->doorFacing;
 								SKSE::log::info("{}: the navmesh's cell hasn't loaded at the end of the move; the player waits at the stand-in for it", g_playerNav->rule->Label());
 							}
 						}
 					}
-					if (g_playerFacing) {
+					if (g_playerFacing && !g_facingWaitsForNav) {
 						const auto facing = *g_playerFacing;
 						g_playerFacing.reset();
 						if (auto* player = RE::PlayerCharacter::GetSingleton()) {
@@ -567,10 +575,18 @@ namespace Placement
 					if (g_playerNavSince && std::chrono::steady_clock::now() - *g_playerNavSince > kNavWaitLimit) {
 						g_playerNav.reset();
 						g_playerNavSince.reset();
+						if (std::exchange(g_facingWaitsForNav, false)) {
+							g_playerFacing.reset();
+						}
 					} else if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 						if (Game::ResolveNavigation(g_playerNav->navPending, a_event->cell).state != Game::NavResolution::State::kPending && FinishPlayerNav(player, *g_playerNav)) {
 							g_playerNav.reset();
 							g_playerNavSince.reset();
+							if (std::exchange(g_facingWaitsForNav, false) && g_playerFacing) {
+								const auto facing = *g_playerFacing;
+								g_playerFacing.reset();
+								ApplyFacing(player, facing);
+							}
 						}
 					}
 				}
@@ -653,6 +669,7 @@ namespace Placement
 		g_playerNav.reset();
 		g_playerNavSince.reset();
 		g_playerFacing.reset();
+		g_facingWaitsForNav = false;
 		g_playerMoveStart.reset();
 		const std::scoped_lock lock{ g_npcLock };
 		g_pendingNpcs.clear();
@@ -661,6 +678,7 @@ namespace Placement
 	void NoteArrival(const Game::Decision& a_decision)
 	{
 		if (a_decision.applyFacing) {
+			g_facingWaitsForNav = false;
 			g_playerFacing = a_decision;
 		}
 	}

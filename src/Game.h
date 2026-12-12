@@ -65,6 +65,16 @@ namespace Game
 	// only once the navmesh's cell has loaded.
 	struct NavTarget;
 
+	// 0.9 `door-facing` / `door-away` (the player only; NPCs keep heading 0): which door, and which way. Worked out at arrival
+	// (ResolveDoorFacing), when the destination's cell is loaded.
+	struct DoorFacingSpec
+	{
+		bool        away{ false };
+		bool        named{ false };  // the entry names the door (else: the nearest load door to the arrival point)
+		RE::FormID  door{ 0 };       // named: its runtime form ID, 0 when the plugin isn't loaded or nothing matches
+		std::string text;            // named: the door as written, for the log
+	};
+
 	// What a door does instead, for one use by one actor. Holds its rule, so a pending NPC fix outlives a reload.
 	struct Decision
 	{
@@ -74,9 +84,23 @@ namespace Game
 		RE::NiPoint3                       position;
 		RE::NiPoint3                       angle;                // radians (x tilt, y, z heading)
 		std::optional<float>               compassDegrees;       // heading is a compass letter: recomputed once the cell is loaded
+		std::optional<DoorFacingSpec>      doorFacing;           // 0.9 player: heading is perpendicular to a door's plane, worked out at the end of the move
 		bool                               applyFacing{ false }; // player: set heading and tilt again at the end of the move (patch-file entries)
 		std::shared_ptr<NavTarget>         navPending;           // 0.8 player, Door-Navmesh whose triangle isn't known yet: `position` is the navmesh's approximate location, the real point is set when the cell has loaded
 	};
+
+	// 0.9: the heading for a `door-facing` / `door-away` arrival of a_actor (the player, in the destination cell), in radians clockwise from
+	// north: the door is the named one, else the nearest load door to the actor within 1024 units in the actor's cell (and, outdoors,
+	// the cells around it and the world's persistent cell). Main thread. found = false: no door (why says so), heading 0. Logs what it did.
+	struct DoorFacingResult
+	{
+		bool        found{ false };
+		float       heading{ 0.0f };
+		RE::FormID  door{ 0 };
+		float       distance{ 0.0f };  // from the door to the actor
+		std::string why;               // not found: the reason
+	};
+	DoorFacingResult ResolveDoorFacing(const DoorFacingSpec& a_spec, RE::TESObjectREFR* a_actor, const RE::NiPoint3& a_arrival);
 
 	// 0.8: tries to resolve a Door-Navmesh target now (main thread): finds the navmesh in its cell if that cell is loaded, checks the
 	// winner and the triangle and computes the centroid. a_cell: the cell that has just loaded, if the caller knows. Failing marks the

@@ -31,6 +31,7 @@ namespace Session
 		double      angleDegrees{ 0 };  // heading as `player.getangle z` prints it (0 to 360)
 		double      tiltDegrees{ 0 };   // as `player.getangle x` prints it
 		double      rollDegrees{ 0 };   // `player.getangle y` (0 for actors); shown only
+		std::string facingText;         // 0.9 `dr set-facing`: a compass letter, door-away or door-facing[:<door>], written as the entry's angle instead of angleDegrees; "" = angleDegrees
 		std::string placement;          // navmesh, or exact when forced
 		std::string cellToken, cellEdid, worldToken, worldEdid;  // `dr write-patch` writes worldToken for an exterior (world != 0), else cellToken
 	};

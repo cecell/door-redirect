@@ -19,6 +19,23 @@ namespace PatchFile
 	// A compass letter (N NE E SE S SW W NW, any case) -> degrees on the player's compass (N 0, E 90 ...).
 	std::optional<float> ParseCompass(std::string_view a_text);
 
+	// 0.9: the angle field's `door-facing` / `door-away` (any case), optionally with the door: `door-facing:0x16072~Skyrim.esm`,
+	// `door-away:edid:SomeDoor~Plugin.esp`. isDoorFacing says the text starts with one of the two words (so an error in the door is
+	// reported as one, not as "angle must be a number"); value is set when the whole text is valid, else error says why.
+	struct DoorFacingParse
+	{
+		bool                           isDoorFacing{ false };
+		std::optional<Rules::DoorFacing> value;
+		std::string                    error;
+	};
+	DoorFacingParse ParseDoorFacing(std::string_view a_text);
+
+	// A form reference as a patch file writes it: "0x16072~Skyrim.esm" or "edid:Name~Plugin.esp".
+	std::string RefToken(const Rules::FormRef& a_ref);
+
+	// "door-away" / "door-facing" / "door-away:0x16072~Skyrim.esm": what is written to an entry for a DoorFacing.
+	std::string FormatDoorFacing(const Rules::DoorFacing& a_facing);
+
 	// What the game writes for one entry (all 8 positional fields, 2 decimals, then `|who:npcs` / `|who:player` when not all).
 	// 0.7: after the positional fields an entry may carry named fields `<key>:<value>` (keys who, prompt; any order, case-insensitive).
 	struct EntryFields
@@ -31,6 +48,7 @@ namespace PatchFile
 		std::string placement{ "navmesh" };
 		std::string who{ "all" };  // all, player or npcs; written as a trailing `who:<value>` field only when not "all"
 		std::string prompt;        // 0.7b: the door prompt's text; written as a last `prompt:<text>` field only when not empty
+		std::string angleText;     // 0.9: written as the angle field instead of `angle` when not empty (a compass letter, door-away, door-facing[:<door>])
 	};
 	std::string FormatEntry(const EntryFields& a_entry);
 

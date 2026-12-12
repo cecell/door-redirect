@@ -216,12 +216,17 @@ namespace PatchFile
 			const auto has = [&](std::size_t a_offset) { return a_positionalEnd > a_first + a_offset && !a_rest[a_first + a_offset].empty(); };
 			if (has(0)) {
 				const auto& text = a_rest[a_first];
-				if (const auto compass = ParseCompass(text)) {
+				if (const auto doorFacing = ParseDoorFacing(text); doorFacing.isDoorFacing) {
+					if (!doorFacing.value) {
+						return doorFacing.error;
+					}
+					a_rule.doorFacing = *doorFacing.value;
+				} else if (const auto compass = ParseCompass(text)) {
 					a_rule.compassDegrees = *compass;
 				} else if (const auto angle = ParseNumber(text)) {
 					a_rule.angleDegrees = *angle;
 				} else {
-					return std::format("angle must be a number or N, NE, E, SE, S, SW, W, NW (got '{}')", text);
+					return std::format("angle must be a number, N, NE, E, SE, S, SW, W, NW, door-facing or door-away (got '{}')", text);
 				}
 			}
 			if (has(1)) {
@@ -336,9 +341,10 @@ namespace PatchFile
 			}
 			const std::span<const std::string> rest(fields.data() + pos, fields.size() - pos);
 			// 0.7: named fields `<key>:<value>` follow the positional ones. The first field after the 5th that looks like one starts them.
+			// (The angle, the first field after the 5th, may be door-facing:<door> / door-away:<door>, which looks like one but isn't.)
 			std::size_t positional = rest.size();
 			for (std::size_t i = 5; i < rest.size(); ++i) {
-				if (SplitNamed(rest[i])) {
+				if (SplitNamed(rest[i]) && !(i == 5 && ParseDoorFacing(rest[i]).isDoorFacing)) {
 					positional = i;
 					break;
 				}
@@ -405,7 +411,7 @@ namespace PatchFile
 			// Named fields start at the first field after the 4th that looks like one.
 			std::size_t positional = fields.size();
 			for (std::size_t i = 4; i < fields.size(); ++i) {
-				if (SplitNamed(fields[i])) {
+				if (SplitNamed(fields[i]) && !(i == 4 && ParseDoorFacing(fields[i]).isDoorFacing)) {
 					positional = i;
 					break;
 				}
@@ -527,6 +533,55 @@ namespace PatchFile
 		return std::nullopt;
 	}
 
+	DoorFacingParse ParseDoorFacing(std::string_view a_text)
+	{
+		DoorFacingParse out;
+		a_text = Trim(a_text);
+		bool away = false;
+		std::string_view rest;
+		if (StartsWithNoCase(a_text, "door-away"sv)) {
+			away = true;
+			rest = a_text.substr("door-away"sv.size());
+		} else if (StartsWithNoCase(a_text, "door-facing"sv)) {
+			rest = a_text.substr("door-facing"sv.size());
+		} else {
+			return out;
+		}
+		if (!rest.empty() && rest.front() != ':') {
+			return out;  // door-awayX: not ours
+		}
+		out.isDoorFacing = true;
+		Rules::DoorFacing facing;
+		facing.away = away;
+		if (!rest.empty()) {
+			const auto token = Trim(rest.substr(1));
+			const auto door = ParseRef(token);
+			if (!door) {
+				out.error = std::format("{} must be followed by nothing or by :<door>, a door reference as 0x<hex>~<plugin> or edid:<editor id>~<plugin> (got '{}')",
+					away ? "door-away" : "door-facing", token);
+				return out;
+			}
+			facing.door = *door;
+		}
+		out.value = std::move(facing);
+		return out;
+	}
+
+	std::string FormatDoorFacing(const Rules::DoorFacing& a_facing)
+	{
+		auto text = std::string(a_facing.away ? "door-away" : "door-facing");
+		if (a_facing.door) {
+			text += ':';
+			text += RefToken(*a_facing.door);
+		}
+		return text;
+	}
+
+	std::string RefToken(const Rules::FormRef& a_ref)
+	{
+		return a_ref.IsEditorId() ? std::format("edid:{}~{}", a_ref.editorId, a_ref.plugin) : std::format("0x{:X}~{}", a_ref.localId, a_ref.plugin);
+	}
+
 	std::string Hex(std::uint32_t a_value)
 	{
 		return std::format("0x{:X}", a_value);
@@ -544,7 +599,7 @@ namespace PatchFile
 	std::string FormatEntry(const EntryFields& a_entry)
 	{
 		auto text = std::format("Door = {}|{}|{}|{}|{}|{}|{}|{}", a_entry.door, Fixed2(a_entry.x), Fixed2(a_entry.y), Fixed2(a_entry.z), a_entry.cell,
-			Fixed2(a_entry.angle), Fixed2(a_entry.tilt), a_entry.placement);
+			a_entry.angleText.empty() ? Fixed2(a_entry.angle) : a_entry.angleText, Fixed2(a_entry.tilt), a_entry.placement);
 		if (!a_entry.who.empty() && !EqualsNoCase(a_entry.who, "all")) {
 			text += "|who:" + Lower(a_entry.who);
 		}

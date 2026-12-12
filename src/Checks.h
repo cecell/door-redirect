@@ -81,6 +81,11 @@ namespace Checks
 		std::string                cellName;
 		std::optional<Grid>        cellGrid;
 		std::optional<Grid>        positionGrid;
+		// 0.9 an entry whose angle is door-facing / door-away: the word as written ("" = the angle is something else), the door it names
+		// (empty = the nearest one at arrival) and whether that door is known in memory
+		std::string                facingWord;
+		std::string                facingDoor;
+		bool                       facingDoorKnown{ true };
 	};
 
 	struct Input
