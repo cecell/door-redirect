@@ -20,7 +20,7 @@ namespace Placement
 		constexpr std::size_t kNavmeshCandidates = 48;    // ... the nearest this many
 		constexpr float       kMovedTolerance = 128.0f;   // an NPC this far from where it was put has moved on: leave it alone
 
-		// TESObjectCELL land height (AE 18998, verified in 1.7.104): terrain height at x,y if the cell's LAND
+		// TESObjectCELL land height (AE 18998, verified in 1.6.1170 and 1.7.104): terrain height at x,y if the cell's LAND
 		// data is loaded; false for interiors, unloaded land or x,y outside the cell.
 		std::optional<float> LandHeight(RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_pos)
 		{

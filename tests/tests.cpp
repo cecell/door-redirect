@@ -3,6 +3,7 @@
 #include "Condition.h"
 #include "Crc32.h"
 #include "ExteriorGrid.h"
+#include "GameSupport.h"
 #include "PatchFile.h"
 #include "PlannerGuard.h"
 #include "Rules.h"
@@ -724,6 +725,19 @@ int main()
 		Check(PatchFile::FormatGameTime(0.0f, 1.0f, 0, 201) == "00:00, 1 Morning Star, 4E 201", "time: midnight on the 1st of Morning Star");
 		Check(PatchFile::FormatGameTime(23.999f, 31.0f, 11, 202) == "23:59, 31 Evening Star, 4E 202", "time: the last minute of the year");
 		Check(PatchFile::FormatGameTime(12.5f, 8.0f, 99, 201) == "12:30, 8 Evening Star, 4E 201", "time: an impossible month is clamped");
+	}
+
+	// --- Supported game versions (user decision 2026-12-11: exactly 1.6.1170 and 1.7.104).
+	{
+		Check(GameSupport::IsSupported({ 1, 7, 104, 0 }) && GameSupport::IsSupported({ 1, 6, 1170, 0 }), "game: 1.7.104 and 1.6.1170 are supported");
+		Check(!GameSupport::IsSupported({ 1, 6, 1179, 0 }) && !GameSupport::IsSupported({ 1, 6, 1130, 0 }) && !GameSupport::IsSupported({ 1, 7, 99, 0 }) &&
+				!GameSupport::IsSupported({ 1, 5, 97, 0 }) && !GameSupport::IsSupported({ 1, 4, 15, 0 }),
+			"game: other AE, SE and VR versions are not");
+		Check(!GameSupport::IsSupported({ 1, 7, 104, 1 }) && !GameSupport::IsSupported({ 1, 6, 1170, 7 }), "game: the build number has to match too");
+		Check(GameSupport::VersionText({ 1, 6, 1179, 0 }) == "1.6.1179" && GameSupport::VersionText({ 1, 5, 97, 0 }) == "1.5.97", "game: version text drops a zero build number");
+		Check(GameSupport::UnsupportedNotice({ 1, 6, 1179, 0 }) ==
+				"DoorRedirect: game version 1.6.1179 isn't supported (1.6.1170 and 1.7.104 are). Doors work normally.",
+			"game: the notification text for an unsupported version");
 	}
 
 	std::cout << std::format("{} checks, {} failed\n", g_checks, g_failures);

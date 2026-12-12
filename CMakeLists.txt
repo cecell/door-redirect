@@ -28,7 +28,10 @@ if(NOT EXISTS "${COMMONLIB_DIR}/CMakeLists.txt")
 	set(COMMONLIB_DIR "${commonlib_SOURCE_DIR}")
 endif()
 
-# SE + AE in one DLL; VR is a separate game we don't target. The hooks themselves are AE-only (1.7.104 verified).
+# SE + AE in one DLL; VR is a separate game we don't target. The hooks themselves are AE-only and run only on 1.6.1170 and
+# 1.7.104 (src/GameSupport.h; main.cpp installs nothing elsewhere). add_commonlibsse_plugin below declares Address Library
+# version independence and struct independence (no STRUCT_DEPENDENT, no COMPATIBLE_RUNTIMES), so SKSE loads the DLL on
+# 1.6.1170 and 1.7.104 alike and the version gate in main.cpp decides what runs.
 set(ENABLE_SKYRIM_SE ON CACHE BOOL " " FORCE)
 set(ENABLE_SKYRIM_AE ON CACHE BOOL " " FORCE)
 set(ENABLE_SKYRIM_VR OFF CACHE BOOL " " FORCE)

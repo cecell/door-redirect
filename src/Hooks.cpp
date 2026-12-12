@@ -11,7 +11,8 @@ namespace Hooks
 {
 	namespace
 	{
-		// AE Address Library IDs and call-site offsets, verified in 1.7.104 (each site is re-checked at runtime).
+		// AE Address Library IDs and call-site offsets, verified in 1.6.1170 and 1.7.104: the same IDs and the same offsets inside
+			// each function on both (docs/research/door-redirect-1.6.1170-port.md). Each site is re-checked at runtime.
 		constexpr std::uint64_t kDoPlayerTeleport = 17924;  // builds the player's PLAYER_TARGET_LOC
 		constexpr std::uint64_t kQueueTargetLoc = 40442;    // PlayerCharacter: store it, processed next frame
 		constexpr std::uint64_t kDoorArrival = 17927;       // the door's arrivalFunc
@@ -516,8 +517,8 @@ namespace Hooks
 				constexpr std::uint8_t kPrologue[] = { 0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56 };
 				constexpr std::uint8_t kReverseTest[] = { 0x80, 0xBE, 0x35, 0x02, 0x00, 0x00, 0x00 };  // cmp byte ptr [rsi+235h], 0
 				if (std::memcmp(code, kPrologue, sizeof(kPrologue)) != 0 || std::memcmp(code + 0x3CE, kReverseTest, sizeof(kReverseTest)) != 0) {
-					SKSE::log::error("planner: GetNeighbors (ID {}): the prologue or the reverse-flag test at +0x3CE doesn't match 1.7.104", kNeighbours);
-					return "NOT installed (GetNeighbors doesn't match 1.7.104)";
+					SKSE::log::error("planner: GetNeighbors (ID {}): the prologue or the reverse-flag test at +0x3CE doesn't match 1.6.1170 / 1.7.104", kNeighbours);
+					return "NOT installed (GetNeighbors doesn't match 1.6.1170 / 1.7.104)";
 				}
 				std::vector<std::uintptr_t> slots;  // slot addresses, unique
 				for (const auto& table : tables) {
@@ -599,7 +600,7 @@ namespace Hooks
 				const auto original = Address(kBackwardLocation);
 				if (!PrologueMatches(kBackwardLocation, { 0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00 }, "PathingDoor backward location") ||
 					!BindLocationFunctions()) {
-					return "NOT installed (a planner function doesn't match 1.7.104)";
+					return "NOT installed (a planner function doesn't match 1.6.1170 / 1.7.104)";
 				}
 				REL::Relocation<std::uintptr_t> vtable{ RE::VTABLE_PathingDoor[0] };
 				const auto                      current = reinterpret_cast<const std::uintptr_t*>(vtable.address())[kSlot];
@@ -725,8 +726,8 @@ namespace Hooks
 				constexpr std::uint8_t kSetStatePrologue[] = { 0x40, 0x53, 0x56, 0x41, 0x54, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x38 };  // push rbx/rsi/r12/r15; sub rsp,38h
 				if (std::memcmp(reinterpret_cast<const void*>(Address(kActivate)), kActivatePrologue, sizeof(kActivatePrologue)) != 0 ||
 					std::memcmp(reinterpret_cast<const void*>(Address(kSetState)), kSetStatePrologue, sizeof(kSetStatePrologue)) != 0) {
-					SKSE::log::error("ghost: SetOpenState 14284/14287 don't match the 1.7.104 prologues");
-					return "NOT installed (SetOpenState doesn't match 1.7.104)";
+					SKSE::log::error("ghost: SetOpenState 14284/14287 don't match the 1.6.1170 / 1.7.104 prologues");
+					return "NOT installed (SetOpenState doesn't match 1.6.1170 / 1.7.104)";
 				}
 				constexpr auto total = kActivateSites.size() + kSetStateSites.size();
 				const auto     installed = InstallAll(std::make_index_sequence<total>{});
@@ -811,7 +812,7 @@ namespace Hooks
 	{
 		SKSE::AllocTrampoline(14 * 26);  // 8 call sites + 13 ghost-door sites here + the console hook (Console::InstallHook), which never allocates its own
 		if (!REL::Module::IsAE()) {
-			SKSE::log::error("DoorRedirect supports Skyrim AE (verified on 1.7.104); doors stay vanilla");
+			SKSE::log::error("DoorRedirect supports Skyrim AE 1.6.1170 and 1.7.104 only; doors stay vanilla");
 			return;
 		}
 		const bool player = InstallPlayer();

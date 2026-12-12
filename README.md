@@ -5,8 +5,9 @@ reference and a destination (an interior cell or a worldspace, plus x, y, z). Wh
 that door, they arrive at the rule's destination instead of the door's teleport marker. No navmesh finalizing, no
 moved markers, and the rule can check the load order first.
 
-Requires SKSE and Address Library. Verified on Skyrim AE 1.7.104 (each patch site is checked at startup; on a
-version where they don't match, doors stay vanilla and the log says so).
+Requires SKSE and Address Library. Supports Skyrim AE 1.6.1170 and 1.7.104 (and no other game version: the plugin
+installs nothing there, writes the reason to its log and shows one notification after a save loads; doors work normally).
+Each patch site is also checked at startup; where one doesn't match, doors stay vanilla and the log says so.
 
 ## Rule files
 
