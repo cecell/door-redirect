@@ -195,6 +195,104 @@ namespace PatchFile
 			return std::pair{ key, Trim(a_field.substr(colon + 1)) };
 		}
 
+		std::vector<std::string> SplitFieldsOf(std::string_view a_content)
+		{
+			std::vector<std::string> fields;
+			for (std::size_t start = 0;;) {
+				const auto bar = a_content.find('|', start);
+				fields.emplace_back(Trim(a_content.substr(start, bar == std::string_view::npos ? std::string_view::npos : bar - start)));
+				if (bar == std::string_view::npos) {
+					break;
+				}
+				start = bar + 1;
+			}
+			return fields;
+		}
+
+		// The optional positional fields (angle, tilt, placement) at rest[first..positionalEnd) and the named fields from positionalEnd
+		// on, shared by Door and Door-Navmesh. "" = ok, else why not.
+		std::string ParseOptions(Rules::Rule& a_rule, std::span<const std::string> a_rest, std::size_t a_first, std::size_t a_positionalEnd)
+		{
+			const auto has = [&](std::size_t a_offset) { return a_positionalEnd > a_first + a_offset && !a_rest[a_first + a_offset].empty(); };
+			if (has(0)) {
+				const auto& text = a_rest[a_first];
+				if (const auto compass = ParseCompass(text)) {
+					a_rule.compassDegrees = *compass;
+				} else if (const auto angle = ParseNumber(text)) {
+					a_rule.angleDegrees = *angle;
+				} else {
+					return std::format("angle must be a number or N, NE, E, SE, S, SW, W, NW (got '{}')", text);
+				}
+			}
+			if (has(1)) {
+				if (const auto tilt = ParseNumber(a_rest[a_first + 1])) {
+					a_rule.tiltDegrees = *tilt;
+				} else {
+					return std::format("tilt must be a number (got '{}')", a_rest[a_first + 1]);
+				}
+			}
+			if (has(2)) {
+				const auto& p = a_rest[a_first + 2];
+				if (EqualsNoCase(p, "navmesh")) {
+					a_rule.placement = Rules::Placement::kNavmesh;
+				} else if (EqualsNoCase(p, "exact")) {
+					a_rule.placement = Rules::Placement::kExact;
+				} else if (EqualsNoCase(p, "ground")) {
+					a_rule.placement = Rules::Placement::kGround;
+				} else if (EqualsNoCase(p, "safe")) {
+					a_rule.placement = Rules::Placement::kSafe;
+				} else {
+					return std::format("placement must be navmesh, exact, ground or safe (got '{}')", p);
+				}
+			}
+			bool seenWho = false, seenPrompt = false;
+			for (std::size_t i = a_positionalEnd; i < a_rest.size(); ++i) {
+				if (a_rest[i].empty()) {
+					continue;  // a stray or trailing '|'
+				}
+				const auto named = SplitNamed(a_rest[i]);
+				if (!named) {
+					return std::format("'{}' comes after a named field: named fields (who:<value>, prompt:<text>) must be last", a_rest[i]);
+				}
+				const auto key = Lower(named->first);
+				const auto value = named->second;
+				if (key == "who") {
+					if (std::exchange(seenWho, true)) {
+						return "who is given twice";
+					}
+					if (EqualsNoCase(value, "all")) {
+						a_rule.who = Rules::Who::kAll;
+					} else if (EqualsNoCase(value, "player")) {
+						a_rule.who = Rules::Who::kPlayer;
+					} else if (EqualsNoCase(value, "npcs")) {
+						a_rule.who = Rules::Who::kNpcs;
+					} else {
+						return std::format("who must be all, player or npcs (got '{}')", value);
+					}
+				} else if (key == "prompt") {
+					if (std::exchange(seenPrompt, true)) {
+						return "prompt is given twice";
+					}
+					if (!value.empty()) {
+						a_rule.prompt = std::string(value);
+					}
+				} else {
+					return std::format("unknown named field '{}:' (known: who, prompt{})", named->first, a_rule.navmesh ? "; winner: is the 4th field" : "");
+				}
+			}
+			return {};
+		}
+
+		// "winner:<plugin>" (key case and spaces ignored, as for the other named fields): the value, else nullopt.
+		std::optional<std::string_view> WinnerValue(std::string_view a_field)
+		{
+			const auto named = SplitNamed(a_field);
+			if (named && EqualsNoCase(named->first, "winner")) {
+				return named->second;
+			}
+			return std::nullopt;
+		}
+
 		struct Entry
 		{
 			std::optional<Rules::Rule> rule;
@@ -281,70 +379,75 @@ namespace PatchFile
 			} else {
 				return fail(std::format("destination (cell or worldspace) must be 0x<hex>~<plugin> or edid:<editor id>~<plugin> (got '{}')", rest[4]));
 			}
-			if (positional > 5 && !rest[5].empty()) {
-				if (const auto compass = ParseCompass(rest[5])) {
-					rule.compassDegrees = *compass;
-				} else if (const auto angle = ParseNumber(rest[5])) {
-					rule.angleDegrees = *angle;
-				} else {
-					return fail(std::format("angle must be a number or N, NE, E, SE, S, SW, W, NW (got '{}')", rest[5]));
+			if (auto error = ParseOptions(rule, rest, 5, positional); !error.empty()) {
+				return fail(std::move(error));
+			}
+			entry.rule = std::move(rule);
+			return entry;
+		}
+
+		// 0.8: `Door-Navmesh = <door>|<navmesh>|<triangle>|winner:<plugin>[|<angle>[|<tilt>[|<placement>]]][|who:..][|prompt:..]`.
+		Entry ParseNavmeshEntry(std::string_view a_content, std::string_view a_file, std::size_t a_line)
+		{
+			Entry entry;
+			auto  fail = [&](std::string a_what) {
+				entry.error = std::format("{} line {}: {}", a_file, a_line, a_what);
+				return std::move(entry);
+			};
+			const auto fields = SplitFieldsOf(a_content);
+			if (!fields.empty() && ConditionOf(fields[0])) {
+				return fail("Door-Navmesh doesn't support conditions (IS:/NOT:) yet; use Door-Conditional with a position");
+			}
+			if (fields.size() < 4 || !WinnerValue(fields[3])) {
+				return fail("expected <door>|<navmesh>|<triangle>|winner:<plugin>[|<angle>[|<tilt>[|<placement>]]][|who:<all|player|npcs>]; "
+							"the winner:<plugin> field is required (the plugin whose version of the navmesh the triangle number is for)");
+			}
+			// Named fields start at the first field after the 4th that looks like one.
+			std::size_t positional = fields.size();
+			for (std::size_t i = 4; i < fields.size(); ++i) {
+				if (SplitNamed(fields[i])) {
+					positional = i;
+					break;
 				}
 			}
-			if (positional > 6 && !rest[6].empty()) {
-				if (const auto tilt = ParseNumber(rest[6])) {
-					rule.tiltDegrees = *tilt;
-				} else {
-					return fail(std::format("tilt must be a number (got '{}')", rest[6]));
-				}
+			if (positional > 7) {
+				return fail(std::format("too many fields before the named ones: after winner:<plugin> only <angle>|<tilt>|<placement> may follow (got {} field(s))", positional - 4));
 			}
-			if (positional > 7 && !rest[7].empty()) {
-				const auto& p = rest[7];
-				if (EqualsNoCase(p, "navmesh")) {
-					rule.placement = Rules::Placement::kNavmesh;
-				} else if (EqualsNoCase(p, "exact")) {
-					rule.placement = Rules::Placement::kExact;
-				} else if (EqualsNoCase(p, "ground")) {
-					rule.placement = Rules::Placement::kGround;
-				} else if (EqualsNoCase(p, "safe")) {
-					rule.placement = Rules::Placement::kSafe;
-				} else {
-					return fail(std::format("placement must be navmesh, exact, ground or safe (got '{}')", p));
-				}
+
+			Rules::Rule rule;
+			rule.file = std::string(a_file);
+			rule.index = a_line;
+			rule.ini = true;
+			if (const auto door = ParseRef(fields[0])) {
+				rule.door = *door;
+			} else {
+				return fail(std::format("door must be 0x<hex>~<plugin> or edid:<editor id>~<plugin> (got '{}')", fields[0]));
 			}
-			bool seenWho = false, seenPrompt = false;
-			for (std::size_t i = positional; i < rest.size(); ++i) {
-				if (rest[i].empty()) {
-					continue;  // a stray or trailing '|'
+			Rules::NavmeshTarget target;
+			if (const auto mesh = ParseRef(fields[1])) {
+				target.mesh = *mesh;
+			} else {
+				return fail(std::format("navmesh must be 0x<hex>~<plugin> or edid:<editor id>~<plugin> (got '{}')", fields[1]));
+			}
+			{
+				const auto& text = fields[2];
+				std::uint32_t value = 0;
+				const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+				if (text.empty() || ec != std::errc{} || end != text.data() + text.size() || value > kMaxTriangle) {
+					return fail(std::format("triangle must be a whole number from 0 to {} (got '{}')", kMaxTriangle, text));
 				}
-				const auto named = SplitNamed(rest[i]);
-				if (!named) {
-					return fail(std::format("'{}' comes after a named field: named fields (who:<value>, prompt:<text>) must be last", rest[i]));
+				target.triangle = value;
+			}
+			{
+				const auto winner = *WinnerValue(fields[3]);
+				if (!IsPluginName(winner)) {
+					return fail(std::format("winner must be a plugin file name (.esp/.esm/.esl) (got '{}')", winner));
 				}
-				const auto key = Lower(named->first);
-				const auto value = named->second;
-				if (key == "who") {
-					if (std::exchange(seenWho, true)) {
-						return fail("who is given twice");
-					}
-					if (EqualsNoCase(value, "all")) {
-						rule.who = Rules::Who::kAll;
-					} else if (EqualsNoCase(value, "player")) {
-						rule.who = Rules::Who::kPlayer;
-					} else if (EqualsNoCase(value, "npcs")) {
-						rule.who = Rules::Who::kNpcs;
-					} else {
-						return fail(std::format("who must be all, player or npcs (got '{}')", value));
-					}
-				} else if (key == "prompt") {
-					if (std::exchange(seenPrompt, true)) {
-						return fail("prompt is given twice");
-					}
-					if (!value.empty()) {
-						rule.prompt = std::string(value);
-					}
-				} else {
-					return fail(std::format("unknown named field '{}:' (known: who, prompt)", named->first));
-				}
+				target.winner = std::string(winner);
+			}
+			rule.navmesh = std::move(target);
+			if (auto error = ParseOptions(rule, fields, 4, positional); !error.empty()) {
+				return fail(std::move(error));
 			}
 			entry.rule = std::move(rule);
 			return entry;
@@ -363,7 +466,7 @@ namespace PatchFile
 			}
 			const auto eq = line.find('=');
 			if (eq == std::string_view::npos) {
-				result.errors.push_back(std::format("{} line {}: expected 'Door = ...' or 'Door-Conditional = ...'", a_fileName, first));
+				result.errors.push_back(std::format("{} line {}: expected 'Door = ...', 'Door-Conditional = ...' or 'Door-Navmesh = ...'", a_fileName, first));
 				continue;
 			}
 			const auto key = Trim(line.substr(0, eq));
@@ -391,15 +494,16 @@ namespace PatchFile
 				}
 				content.erase(close);
 			}
-			if (!EqualsNoCase(key, "door") && !EqualsNoCase(key, "door-conditional")) {
-				result.errors.push_back(std::format("{} line {}: unknown key '{}' (use Door or Door-Conditional)", a_fileName, first, key));
+			const bool navmesh = EqualsNoCase(key, "door-navmesh");
+			if (!EqualsNoCase(key, "door") && !EqualsNoCase(key, "door-conditional") && !navmesh) {
+				result.errors.push_back(std::format("{} line {}: unknown key '{}' (use Door, Door-Conditional or Door-Navmesh)", a_fileName, first, key));
 				continue;
 			}
 			if (broken) {
 				result.errors.push_back(std::format("{} line {}: unexpected text after '}}'", a_fileName, first));
 				continue;
 			}
-			auto entry = ParseEntry(content, a_fileName, first);
+			auto entry = navmesh ? ParseNavmeshEntry(content, a_fileName, first) : ParseEntry(content, a_fileName, first);
 			if (entry.rule) {
 				result.rules.push_back(std::move(*entry.rule));
 			} else {
@@ -448,6 +552,16 @@ namespace PatchFile
 			text += "|prompt:" + a_entry.prompt;
 		}
 		return text;
+	}
+
+	std::string NavmeshFragment(std::string_view a_meshToken, std::uint32_t a_triangle, std::string_view a_winner)
+	{
+		return std::format("navmesh {} triangle {} (winner: {})", a_meshToken, a_triangle, a_winner);
+	}
+
+	std::string NavmeshFields(std::string_view a_meshToken, std::uint32_t a_triangle, std::string_view a_winner)
+	{
+		return std::format("{}|{}|winner:{}", a_meshToken, a_triangle, a_winner);
 	}
 
 	std::string PromptError(std::string_view a_text)
@@ -529,7 +643,7 @@ namespace PatchFile
 				continue;
 			}
 			const auto key = Trim(line.substr(0, eq));
-			if (EqualsNoCase(key, "door") || EqualsNoCase(key, "door-conditional")) {
+			if (EqualsNoCase(key, "door") || EqualsNoCase(key, "door-conditional") || EqualsNoCase(key, "door-navmesh")) {
 				++count;
 			}
 			// A braced entry may continue on the following lines: skip to its closing brace.
@@ -678,7 +792,7 @@ namespace PatchFile
 
 		bool IsEntryKey(std::string_view a_key)
 		{
-			return EqualsNoCase(a_key, "door") || EqualsNoCase(a_key, "door-conditional");
+			return EqualsNoCase(a_key, "door") || EqualsNoCase(a_key, "door-conditional") || EqualsNoCase(a_key, "door-navmesh");
 		}
 
 		std::vector<std::string> SplitFields(std::string_view a_content)
@@ -773,6 +887,7 @@ namespace PatchFile
 			entry.firstLine = i + 1;
 			entry.on = !line.off;
 			entry.conditional = EqualsNoCase(Trim(line.text.substr(0, eq)), "door-conditional");
+			entry.navmesh = EqualsNoCase(Trim(line.text.substr(0, eq)), "door-navmesh");
 			entry.note = std::move(note);
 			note.clear();
 
@@ -813,7 +928,14 @@ namespace PatchFile
 				entry.conditions += fields[pos];
 				++pos;
 			}
-			if (closed && fields.size() - pos >= 5) {
+			if (entry.navmesh) {
+				if (closed && pos == 0 && fields.size() >= 4 && WinnerValue(fields[3])) {
+					entry.valid = true;
+					entry.door = fields[0];
+					// as written (the triangle may not be a number in a bad entry)
+					entry.destination = std::format("navmesh {} triangle {} (winner: {})", fields[1], fields[2], *WinnerValue(fields[3]));
+				}
+			} else if (closed && fields.size() - pos >= 5) {
 				entry.valid = true;
 				entry.door = fields[pos];
 				entry.x = fields[pos + 1];
@@ -828,9 +950,11 @@ namespace PatchFile
 
 	std::string EntryLine(const EntryInfo& a_entry)
 	{
-		const char* kind = a_entry.conditional ? "Door-Conditional" : "Door";
+		const char* kind = a_entry.conditional ? "Door-Conditional" : (a_entry.navmesh ? "Door-Navmesh" : "Door");
 		auto        text = std::format("{}. line {}  {}  {}  ", a_entry.number, a_entry.firstLine, a_entry.on ? "ON" : "OFF", kind);
-		if (a_entry.valid) {
+		if (a_entry.valid && a_entry.navmesh) {
+			text += std::format("{} -> {}", a_entry.door, a_entry.destination);
+		} else if (a_entry.valid) {
 			text += std::format("{} -> {} ({}, {}, {})", a_entry.door, a_entry.destination, a_entry.x, a_entry.y, a_entry.z);
 		} else {
 			text += "(cannot be read; see 'dr reload')";

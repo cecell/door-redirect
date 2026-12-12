@@ -91,6 +91,11 @@ namespace Checks
 				add(Kind::kProblem, std::format("DR: {}: entry is not used: {}", where, e.reason));
 				continue;
 			}
+			if (e.state == State::kPending && !e.navPending.empty()) {
+				add(Kind::kNote, std::format("DR: {}: door {}: {}: its cell hasn't loaded yet (the game has a navmesh's data only once its cell has loaded), so the winner and the triangle haven't been checked; the entry waits for it.",
+					where, e.doorToken, e.navPending));
+				continue;
+			}
 			if (e.state == State::kPending) {
 				add(Kind::kNote, std::format("DR: {}: door {}: destination cell {} hasn't loaded yet (an exterior cell exists only once its area has loaded), so the entry waits for it and its position couldn't be checked against that cell.",
 					where, e.doorToken, Or(e.destCellToken, "(unknown)")));

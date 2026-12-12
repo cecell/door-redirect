@@ -347,6 +347,12 @@ namespace Placement
 		// still be loading when the arrival function runs; it is done by PositionPlayerEvent kFinish).
 
 		std::optional<Game::Decision> g_playerFix;  // main thread only
+		// 0.8 Door-Navmesh: the player was sent to the navmesh's cell at its approximate location while the triangle wasn't known; the
+		// rest of the move (to the triangle's centroid, then the entry's placement) happens when the move has finished or, if the
+		// cell loads later, when it has. main thread only
+		std::optional<Game::Decision>                        g_playerNav;
+		std::optional<std::chrono::steady_clock::time_point> g_playerNavSince;
+		constexpr auto                                       kNavWaitLimit = std::chrono::seconds(120);
 		std::optional<Game::Decision> g_playerFacing;  // main thread only: heading and tilt to set when the move is over
 
 		// The heading/tilt of a patch-file entry, once the destination cell is loaded (a compass letter needs its north).
@@ -457,6 +463,55 @@ namespace Placement
 			}
 		}
 
+		// 0.8: the second half of a player's Door-Navmesh arrival. False while the navmesh's cell still hasn't loaded (the caller keeps
+		// waiting); true when it is over (moved to the triangle, or the triangle was refused and the player stays at the stand-in).
+		bool FinishPlayerNav(RE::PlayerCharacter* a_player, const Game::Decision& a_decision)
+		{
+			const auto  result = Game::ResolveNavigation(a_decision.navPending);
+			const auto& rule = *a_decision.rule;
+			if (result.state == Game::NavResolution::State::kPending) {
+				return false;
+			}
+			if (result.state == Game::NavResolution::State::kFailed) {
+				SKSE::log::warn("{}: {}; the player stays at the navmesh's approximate location ({:.1f}, {:.1f}, {:.1f}) and the door's next entry is used from now on", rule.Label(),
+					result.reason, a_player->GetPositionX(), a_player->GetPositionY(), a_player->GetPositionZ());
+				return true;
+			}
+			Game::Decision fixed = a_decision;
+			fixed.navPending.reset();
+			fixed.position = result.point;
+			auto*             cell = a_player->GetParentCell();
+			RE::NiPoint3      spot = result.point;
+			std::string       how = "the centroid";
+			switch (rule.placement) {
+			case Rules::Placement::kNavmesh: {
+				using Fn = void(RE::TESObjectREFR*, RE::TESObjectCELL*, RE::TESWorldSpace*, float, RE::NiPoint3*);
+				static REL::Relocation<Fn> snap{ REL::ID(37438) };
+				snap(a_player, cell, a_player->GetWorldspace(), a_player->GetAngleZ(), &spot);
+				how = "the navmesh snap of the centroid";
+				break;
+			}
+			case Rules::Placement::kExact:
+				break;
+			case Rules::Placement::kGround:
+				if (const auto land = LandHeight(cell, result.point)) {
+					spot = { result.point.x, result.point.y, *land + kLift };
+					how = "the terrain under the centroid";
+					break;
+				}
+				[[fallthrough]];  // interior, or the land isn't loaded: like "safe"
+			case Rules::Placement::kSafe:
+				SKSE::log::info("{}: the player is at the navmesh's approximate location; {} placement around the centroid ({:.1f}, {:.1f}, {:.1f}) follows", rule.Label(),
+					Rules::Name(rule.placement), result.point.x, result.point.y, result.point.z);
+				a_player->SetPosition(result.point, true);  // so the cell around the centroid is the one Settle looks at
+				Settle(a_player, fixed, true);
+				return true;
+			}
+			a_player->SetPosition(spot, true);
+			SKSE::log::info("{}: the player moved to {} ({:.1f}, {:.1f}, {:.1f})", rule.Label(), how, spot.x, spot.y, spot.z);
+			return true;
+		}
+
 		class PositionSink : public RE::BSTEventSink<RE::PositionPlayerEvent>
 		{
 		public:
@@ -478,6 +533,16 @@ namespace Placement
 							Settle(player, fix, true);
 						}
 					}
+					if (g_playerNav) {
+						if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+							if (FinishPlayerNav(player, *g_playerNav)) {
+								g_playerNav.reset();
+								g_playerNavSince.reset();
+							} else {
+								SKSE::log::info("{}: the navmesh's cell hasn't loaded at the end of the move; the player waits at the stand-in for it", g_playerNav->rule->Label());
+							}
+						}
+					}
 					if (g_playerFacing) {
 						const auto facing = *g_playerFacing;
 						g_playerFacing.reset();
@@ -487,6 +552,27 @@ namespace Placement
 					}
 					Session::OnPlayerMoveFinished();
 					QueueAllNpcs();  // NPCs that arrived with the player, or whose 3D loaded during the move
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		};
+
+		// 0.8: a cell finished loading while the player waits for a Door-Navmesh triangle's cell.
+		class NavCellSink : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>
+		{
+		public:
+			RE::BSEventNotifyControl ProcessEvent(const RE::TESCellFullyLoadedEvent* a_event, RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*) override
+			{
+				if (a_event && a_event->cell && g_playerNav && !PlayerMoving()) {
+					if (g_playerNavSince && std::chrono::steady_clock::now() - *g_playerNavSince > kNavWaitLimit) {
+						g_playerNav.reset();
+						g_playerNavSince.reset();
+					} else if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+						if (Game::ResolveNavigation(g_playerNav->navPending, a_event->cell).state != Game::NavResolution::State::kPending && FinishPlayerNav(player, *g_playerNav)) {
+							g_playerNav.reset();
+							g_playerNavSince.reset();
+						}
+					}
 				}
 				return RE::BSEventNotifyControl::kContinue;
 			}
@@ -551,17 +637,21 @@ namespace Placement
 	{
 		static PositionSink position;
 		static LoadedSink   loaded;
+		static NavCellSink  navCell;
 		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 			player->AsPositionPlayerEventSource()->AddEventSink(&position);
 		}
 		if (auto* events = RE::ScriptEventSourceHolder::GetSingleton()) {
 			events->AddEventSink<RE::TESObjectLoadedEvent>(&loaded);
+			events->AddEventSink<RE::TESCellFullyLoadedEvent>(&navCell);
 		}
 	}
 
 	void Reset()
 	{
 		g_playerFix.reset();
+		g_playerNav.reset();
+		g_playerNavSince.reset();
 		g_playerFacing.reset();
 		g_playerMoveStart.reset();
 		const std::scoped_lock lock{ g_npcLock };
@@ -756,6 +846,18 @@ namespace Placement
 		const auto& rule = *a_decision.rule;
 		const bool  isPlayer = a_actor && a_actor->IsPlayerRef();
 		const auto  who = Game::Name(a_actor);
+
+		if (a_decision.navPending && isPlayer) {
+			// 0.8 Door-Navmesh, triangle not known yet: arrive at the navmesh's approximate location (the game's own snap, so the player is on
+			// the navmesh if its cell is there), then move to the triangle's centroid when the cell has loaded (FinishPlayerNav).
+			*a_io = a_decision.position;
+			a_vanilla(a_actor, a_cell, a_world, a_rotZ, a_io);
+			g_playerNav = a_decision;
+			g_playerNavSince = std::chrono::steady_clock::now();
+			SKSE::log::info("{} {}: navmesh triangle not known yet; stand-in at ({:.1f}, {:.1f}, {:.1f}), the move to the triangle follows once its cell has loaded", who,
+				rule.Label(), a_io->x, a_io->y, a_io->z);
+			return;
+		}
 
 		switch (rule.placement) {
 		case Rules::Placement::kNavmesh:

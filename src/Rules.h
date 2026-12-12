@@ -38,6 +38,16 @@ namespace Rules
 	};
 	std::string_view Name(Who a_who);
 
+	// 0.8 `Door-Navmesh`: the destination is a navmesh triangle instead of a cell and a position. The cell or worldspace comes
+	// from the navmesh (the navigation data's record of it), the arrival point is the triangle's centroid, and `winner` names
+	// the plugin whose version of the navmesh the triangle number belongs to (another mod's override can renumber triangles).
+	struct NavmeshTarget
+	{
+		FormRef       mesh;
+		std::uint32_t triangle{ 0 };
+		std::string   winner;  // plugin file name, as written
+	};
+
 	struct Rule
 	{
 		std::string file;    // the rule file's name, for messages
@@ -55,6 +65,7 @@ namespace Rules
 		// Destination: an interior cell, or a worldspace (exterior; the position picks the cell).
 		std::optional<FormRef>  cell;
 		std::optional<FormRef>  world;
+		std::optional<NavmeshTarget> navmesh;  // 0.8 INI Door-Navmesh: set instead of cell/world/position (position is filled in at run time)
 		std::array<float, 3>    position{};
 		std::optional<float>    angleDegrees;  // facing, degrees clockwise from north (+Y); default 0
 		std::optional<float>    compassDegrees;  // INI compass letter: heading on the player's compass; world heading = this + the cell's north rotation

@@ -90,7 +90,7 @@ through. An NPC that has moved more than 128 units away from that point by then 
 A shorter format, written by the `dr` console commands below or by hand. Files live in `Data\DoorRedirect\` and are named
 `<patch name>_DOOR.ini` (UTF-8 or ASCII). They are read once the game's data is loaded, after the JSON files, in
 alphabetical order, line by line. A line whose first non-blank character is `;` is a comment; blank lines are ignored;
-keys (`Door`, `Door-Conditional`) ignore case; spaces around `=`, `|` and each field are ignored.
+keys (`Door`, `Door-Conditional`, `Door-Navmesh`) ignore case; spaces around `=`, `|` and each field are ignored.
 
 ```ini
 ; Whiterun: the back door of the Bannered Mare leads to the cellar
@@ -144,6 +144,47 @@ isn't one of the four condition kinds starts the normal entry.
 A bad entry is skipped and logged (file, line, reason); the entries around it still work. Patch entries apply to the
 player and to NPCs unless `who:` says otherwise.
 
+### Door-Navmesh (0.8): a destination from a navmesh triangle
+
+Writing a patch by hand is easier when the destination is a navmesh triangle: no x, y, z, no cell, no rotation maths.
+
+```ini
+; the back door of the Bannered Mare: arrive on triangle 12 of that navmesh, which must be USSEP's version of it
+Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:USSEP.esp
+```
+
+`Door-Navmesh = <door>|<navmesh>|<triangle>|winner:<plugin>[|<angle>[|<tilt>[|<placement>]]][|who:<all|player|npcs>][|prompt:<text>]`
+
+| field | meaning |
+|---|---|
+| `<door>` | As for `Door`. |
+| `<navmesh>` | The NAVM record: `0x<hex>~<plugin file>` (the form ID relative to the plugin that adds it), or `edid:<editor id>~<plugin>` (navmeshes have no editor IDs in the game's own data, and the editor ID is only known while the navmesh is loaded, so write the form ID). `dr navm-check` prints it. |
+| `<triangle>` | The triangle's index in the navmesh, a whole number from 0 to 65534. `dr navm-check` prints it. |
+| `winner:<plugin>` | **Required**, always the fourth field. The plugin whose version of the navmesh you counted the triangle in. Another mod's override of the same navmesh can add, delete and renumber triangles, so the entry is only used when the **winning** override (the one in effect in this load order) comes from this plugin. A missing `winner:` is an error. |
+| `<angle>`, `<tilt>`, `<placement>`, `who:`, `prompt:` | Exactly as for `Door`, in the same order (empty positional fields can be skipped with `|`). The placement default is `navmesh`. |
+
+Braces and several lines work as for `Door` (`Door-Navmesh = { ... }`). The entry competes for its door like any other: in file order, the first valid one wins.
+`Door-Navmesh` has no conditions yet: it can't be written as `Door-Conditional`, and conditions in front of it are an error.
+
+What it does:
+
+- The destination is the navmesh's own cell (an interior), or its worldspace (an exterior): the game's navigation data (NAVI) knows it for every
+  navmesh from the start. The navmesh must be listed in the winning NAVI, and both its plugin and the `winner:` plugin must be loaded.
+- The arrival point is the **centroid** of the triangle (the mean of its three corners, height included). Then the placement applies as usual
+  (`navmesh`, the default, is the game's snap from that point, which leaves a point on the navmesh alone).
+- The triangles of a navmesh are only in memory once its cell has loaded, so the entry is *pending* until then. At that moment DoorRedirect checks
+  the winner (`navmesh 0x.. is overridden by X.esp (winner must be Y.esp); its triangles may be renumbered`), that the triangle exists (`navmesh 0x.. has N
+  triangles; triangle M doesn't exist`) and is not deleted, and caches the point for the rest of the game. A failed check logs the reason, turns the entry off
+  for the session (`dr check` reports it as a problem) and the door's next entry is used instead; `dr reload` tries again.
+- While pending: **NPCs** use the door normally (logged once). The **player** is sent to the navmesh's cell at the navmesh's approximate location from
+  the navigation data, and moved to the triangle's centroid once that cell has loaded (at the end of the move, or when the cell reports it has loaded).
+  The planner, the travel estimates and the door prompt ignore a pending entry, as they do a pending exterior cell.
+- If the navmesh's cell is loaded when the rules are read (for example `dr reload` while you stand there), it resolves at once.
+
+`dr door-info` and `dr list-entries` show the entry (navmesh, triangle, winner, and the point once it is known); `dr check` covers it.
+To find the numbers: stand on the spot you want and run `dr navm-check`; it prints
+`navmesh 0x7A2B1~Skyrim.esm triangle 12 (winner: USSEP.esp)` and the same as fields to paste after the door (`0x7A2B1~Skyrim.esm|12|winner:USSEP.esp`).
+
 ## The `dr` console command
 
 Open the console (`~`) and type `dr help`. Since 0.6 the commands that change things (patch, add-door, set-destination,
@@ -169,7 +210,7 @@ the game (loading a save keeps it). To build a patch entry:
 | `dr toggle [<file>] --<N>--` (aliases `entry-toggle`; `dr entry-on`, `dr entry-off`) | (0.6) Switch entry N of a file on or off (see "Entries" below). |
 | `dr door-info [<door>]` (alias `door`) | (0.6) Everything known about a door (see "Door info" below). |
 | `dr tp-door-dest [<door>] [force]` (alias `tp-arrival`) | (0.6) Go to where a door drops the player, check the spot and go back if it is unsafe (see below). |
-| `dr whereami` (alias `where`) | (0.6) Worldspace, cell, position, angles, navmesh triangle and the game's date and time. |
+| `dr whereami` (alias `where`) | (0.6) Worldspace, cell, position, angles, navmesh triangle (0.8: and the plugin that won that navmesh) and the game's date and time. |
 | `dr check [<file>]` | (0.7) Check the active entries, or every entry of one patch file (`<file>` = name or `--<n>--`), for problems (see "Patch checks" below). Not an editing command. |
 | `dr set-prompt [<text>]` | (0.7b, editing) The door prompt text of the entry being built: `DR: Prompt for this entry: "<text>".` With no text it goes back to automatic (`DR: Prompt for this entry: automatic (the destination's name).`). `dr write-patch` writes it as `prompt:<text>` and loads the entry (nothing is written for automatic), then resets it to automatic; `dr status` and `dr print-dest` show it. Text containing `|` (or a control character, or longer than 120 characters) is refused. A pair of double quotes around the whole text is dropped. |
 | `dr set-who all\|player\|npcs` | (0.7, editing) Who the entry being built applies to. `dr write-patch` writes it as `who:<value>` (nothing for `all`) and then resets it to `all`; `dr status` and `dr print-dest` show it. |
@@ -181,7 +222,7 @@ the game (loading a save keeps it). To build a patch entry:
 | `dr set-destination [force]` (`set-dest`) | Register where you stand (cell, position, facing, tilt). Refuses a spot more than 100 units above the ground (run it again to take the recommended z instead) or off the navmesh, unless `force` is given. A forced destination is written with placement `exact`. |
 | `dr conflicts [<door>]` (aliases `conflict`, `check-conflict`, `check-conflicts`, `conflict-check`, `conflict-checks`) | List every patch file that has entries for a door, with the number of entries: the door given (`0x<hex>~<plugin>` or `edid:<edid>~<plugin>`), else the selected one, else (nothing selected) the next load door you use (you go back to where you stood, nothing is registered; `dr cancel` stops waiting). Only one of this and `dr add-door` can be waiting at a time. |
 | `dr open-file <name>` / `dr open-file --<n>--` | Open the patch file in your default editor. |
-| `dr navm-check` | Is this position on a navmesh triangle (and how far away is the nearest one)? |
+| `dr navm-check` | Is this position on a navmesh triangle (and how far away is the nearest one)? (0.8) On a triangle it also prints `navmesh 0x..~X.esm triangle N (winner: Y.esp)` and the fields to paste into a `Door-Navmesh` entry. |
 | `dr print-dest` | Show the registered destination. |
 | `dr dereg-destination` / `dr dereg-dest` | Forget the destination (run it twice to confirm). |
 | `dr tp-to-destination` / `dr tp-to-dest` | Go to the registered destination. |
@@ -200,7 +241,7 @@ Any other `dr` command between the two runs of a "run it again" command cancels 
 
 ### Entries (0.6)
 
-`dr list-entries [<file>]` numbers every `Door` / `Door-Conditional` entry of a patch file (1-based, in file order,
+`dr list-entries [<file>]` numbers every `Door` / `Door-Conditional` / `Door-Navmesh` entry of a patch file (1-based, in file order,
 switched-off entries included):
 
 ```
@@ -250,7 +291,8 @@ notification says so; `dr cancel` stops waiting). It prints:
   whether the portal's door really is this door. If no portal names it, the nearest portal within 512 units is shown with
   the door it belongs to. A cell that isn't loaded is reported as such;
 - DoorRedirect: the entry in use (file and line, or JSON rule), its destination, pending or not, and the planner's view
-  (what the hooked far side is, with the same engine navmesh check), or "no rule".
+  (what the hooked far side is, with the same engine navmesh check), or "no rule". For a `Door-Navmesh` entry (0.8): navmesh, triangle, winner,
+  and either the triangle's centroid and its cell, or why it isn't known yet (waiting for the cell to load, or the failed check).
 
 ### Going to a door's arrival point (0.6)
 

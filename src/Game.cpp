@@ -7,6 +7,28 @@
 
 namespace Game
 {
+	// 0.8 Door-Navmesh (docs/research/navmesh-lookup.md). Shared (by key: navmesh, triangle, winner) between the entries that name
+	// the same triangle, and kept for the session. The immutable rule snapshot points at it; the AI threads read `state` (acquire)
+	// and then the result, which the main thread wrote before storing `state` (release).
+	struct NavTarget
+	{
+		std::string   label;      // the first entry that asked for it, for the log
+		RE::FormID    meshId{ 0 };
+		std::string   meshText;   // "0x7A2B1~Skyrim.esm" as written
+		std::uint32_t triangle{ 0 };
+		std::string   winner;
+		// From the navigation data (NAVI), set at creation and never changed:
+		RE::TESObjectCELL* interior{ nullptr };  // the navmesh's cell when it is an interior
+		RE::TESWorldSpace* world{ nullptr };     // else the worldspace and the grid cell
+		std::int16_t       gridX{ 0 }, gridY{ 0 };
+		RE::NiPoint3       approx;
+		// The result: 0 waiting for the cell, 1 resolved, 2 failed.
+		std::atomic<int>     state{ 0 };
+		std::array<float, 3> centroid{};
+		std::string          reason;  // failed
+		std::atomic<bool>    doorLogged{ false };  // "not resolved yet; the door works normally for NPCs" is logged once
+	};
+
 	namespace
 	{
 		constexpr float kPi = 3.14159265358979323846f;
@@ -41,22 +63,49 @@ namespace Game
 			RE::TESObjectCELL*                 interior{ nullptr };
 			RE::TESWorldSpace*                 world{ nullptr };
 			std::shared_ptr<Pending>           pending;  // set while the destination cell was not loaded at load time
+			std::shared_ptr<NavTarget>         nav;      // 0.8 Door-Navmesh: the triangle destination (no cell, world or position in the rule)
 		};
+
+		constexpr int kNavPending = 0;
+		constexpr int kNavResolved = 1;
+		constexpr int kNavFailed = 2;
 
 		RE::TESObjectCELL* DestInterior(const Active& a_active)
 		{
+			if (a_active.nav) {  // known only once the triangle is: until then the entry behaves as if it had no destination
+				return a_active.nav->state.load(std::memory_order_acquire) == kNavResolved ? a_active.nav->interior : nullptr;
+			}
 			return a_active.interior ? a_active.interior : (a_active.pending ? a_active.pending->interior.load(std::memory_order_acquire) : nullptr);
 		}
 
 		RE::TESWorldSpace* DestWorld(const Active& a_active)
 		{
+			if (a_active.nav) {
+				return a_active.nav->state.load(std::memory_order_acquire) == kNavResolved ? a_active.nav->world : nullptr;
+			}
 			return a_active.world ? a_active.world : (a_active.pending ? a_active.pending->world.load(std::memory_order_acquire) : nullptr);
 		}
 
 		// Whether the entry has no destination yet (so the door works normally and the planner leaves it alone).
 		bool IsPending(const Active& a_active)
 		{
+			if (a_active.nav) {
+				return a_active.nav->state.load(std::memory_order_acquire) != kNavResolved;
+			}
 			return a_active.pending && !DestInterior(a_active) && !DestWorld(a_active);
+		}
+
+		// Where the entry sends someone: the rule's position, or a Door-Navmesh entry's triangle centroid once it is known (until then the
+		// navmesh's approximate location, which only a player's stand-in move uses).
+		RE::NiPoint3 PositionOf(const Active& a_active)
+		{
+			if (a_active.nav) {
+				if (a_active.nav->state.load(std::memory_order_acquire) == kNavResolved) {
+					return { a_active.nav->centroid[0], a_active.nav->centroid[1], a_active.nav->centroid[2] };
+				}
+				return a_active.nav->approx;
+			}
+			return { a_active.rule->position[0], a_active.rule->position[1], a_active.rule->position[2] };
 		}
 
 		// Tries to resolve a pending entry: a_cell if the caller has the cell at hand (the cell-loaded event), else a lookup
@@ -113,6 +162,7 @@ namespace Game
 			std::unordered_map<RE::FormID, Active> byDoor;
 			std::vector<ParsedFile>                files;  // JSON files first, then patch files, in precedence order
 			std::vector<std::shared_ptr<Pending>>  pendings;  // entries still waiting for their exterior destination cell
+			std::vector<std::shared_ptr<NavTarget>> navs;     // 0.8 Door-Navmesh targets of active entries that weren't resolved when the rules were built
 			std::vector<EntryStatus>               statuses;  // what became of every entry whose condition held, in file order (0.7, `dr check`)
 		};
 		std::mutex                     g_setLock;
@@ -404,6 +454,246 @@ namespace Game
 			SKSE::log::info("{}: destination cell {} is not at grid ({}, {}) in any of {} candidate worldspace(s) ({:.2f} ms); the entry waits for the cell to load (does its position lie inside that cell?)",
 				a_label, a_cellText, *gridX, *gridY, tried, elapsed());
 			return {};
+		}
+
+		// ---------------------------------------------------------------------------------------------
+		// 0.8 Door-Navmesh (docs/research/navmesh-lookup.md)
+
+		Summary InstallRules(std::vector<ParsedFile> a_files);
+
+		// The navigation data the NAVI record fills at data load: TES::GetNavMeshInfoMap (AE ID 13403; it only constructs the map if
+		// there is none, which can't be the case once the data has loaded) and, through the map, a navmesh's info by its form ID
+		// (BSNavmeshInfoMap vfunc 2 = ID 30383: a hash lookup under the map's read lock). Same code on 1.6.1170 and 1.7.104.
+		constexpr std::uint64_t kNavMeshInfoMapGetter = 13403;
+		// PathingCell (the BSPathingCell subclass NAVI infos hold): +0x10 worldspace form ID (0 for an interior), +0x14 the interior cell's
+		// form ID or, outdoors, the grid cell packed as (x << 16) | (y & 0xFFFF). Verified in PathingCell::Read/Resolve (IDs 30778,
+		// 30784) on both versions; the vtable (ID 204305) is checked before the object is read.
+		constexpr std::uint64_t kPathingCellVtable = 204305;
+		struct PathingCellView
+		{
+			std::uintptr_t vtable;
+			std::int32_t   refCount;
+			std::int32_t   pad;
+			std::uint32_t  world;
+			std::uint32_t  cellOrGrid;
+		};
+
+		const RE::BSNavmeshInfo* NavInfoOf(RE::FormID a_meshId)
+		{
+			auto* tes = RE::TES::GetSingleton();
+			if (!tes) {
+				return nullptr;
+			}
+			using Fn = RE::NavMeshInfoMap*(RE::TES*);
+			static REL::Relocation<Fn> getter{ REL::ID(kNavMeshInfoMapGetter) };
+			auto*                      map = getter(tes);
+			return map ? static_cast<RE::BSNavmeshInfoMap*>(map)->GetNavmeshInfo(a_meshId) : nullptr;
+		}
+
+		std::mutex                                                  g_navLock;  // main thread mostly; the console may ask too
+		std::map<std::string, std::shared_ptr<NavTarget>, std::less<>> g_navTargets;
+
+		std::string NavKey(RE::FormID a_meshId, std::uint32_t a_triangle, std::string_view a_winner)
+		{
+			return std::format("{:08X}:{}:{}", a_meshId, a_triangle, Lower(a_winner));
+		}
+
+		// The target for a Door-Navmesh entry (made once, from the navigation data); null with a_reason set when the entry can't be used.
+		std::shared_ptr<NavTarget> NavTargetFor(const Rules::Rule& a_rule, const std::string& a_label, LiveForms& a_live, std::string& a_reason)
+		{
+			const auto& nav = *a_rule.navmesh;
+			if (!LoadedPlugin(nav.mesh.plugin)) {
+				a_reason = std::format("navmesh {}: plugin not loaded", nav.mesh.Describe());
+				return nullptr;
+			}
+			if (!LoadedPlugin(nav.winner)) {
+				a_reason = std::format("winner {}: plugin not loaded, so it can't be the winner of navmesh {}", nav.winner, nav.mesh.Describe());
+				return nullptr;
+			}
+			RE::FormID meshId = 0;
+			if (nav.mesh.IsEditorId()) {
+				// Navmeshes have no editor IDs in the game's own data; one is only known while the navmesh is in memory (po3's Tweaks).
+				if (const auto* mesh = FindByEditorId<RE::NavMesh>(nav.mesh.editorId, nav.mesh.plugin, a_live)) {
+					meshId = mesh->GetFormID();
+				} else {
+					a_reason = std::format("navmesh {}: an editor ID is only known while the navmesh is loaded; write its form ID (0x<hex>~<plugin>) instead", nav.mesh.Describe());
+					return nullptr;
+				}
+			} else {
+				meshId = RuntimeId(nav.mesh);
+			}
+			if (!meshId) {
+				a_reason = std::format("navmesh {}: plugin not loaded", nav.mesh.Describe());
+				return nullptr;
+			}
+			const auto key = NavKey(meshId, nav.triangle, nav.winner);
+			{
+				const std::scoped_lock lock{ g_navLock };
+				if (const auto it = g_navTargets.find(key); it != g_navTargets.end()) {
+					return it->second;
+				}
+			}
+			const auto* info = NavInfoOf(meshId);
+			if (!info) {
+				a_reason = std::format("navmesh {} isn't in the navigation data (NAVI) of this load order, so the game doesn't use it (is it the right form ID, and is its plugin the one that adds it?)", nav.mesh.Describe());
+				return nullptr;
+			}
+			const auto* cell = info->pathingCell.get();
+			if (!cell) {
+				a_reason = std::format("navmesh {}: the navigation data has no cell for it", nav.mesh.Describe());
+				return nullptr;
+			}
+			static REL::Relocation<std::uintptr_t> vtable{ REL::ID(kPathingCellVtable) };
+			const auto*                            view = reinterpret_cast<const PathingCellView*>(cell);
+			if (view->vtable != vtable.address()) {
+				a_reason = std::format("navmesh {}: unexpected kind of pathing cell in the navigation data", nav.mesh.Describe());
+				return nullptr;
+			}
+			auto target = std::make_shared<NavTarget>();
+			target->label = a_label;
+			target->meshId = meshId;
+			target->meshText = nav.mesh.IsEditorId() ? nav.mesh.Describe() : std::format("0x{:X}~{}", nav.mesh.localId, nav.mesh.plugin);
+			target->triangle = nav.triangle;
+			target->winner = nav.winner;
+			target->approx = info->approxLocation;
+			if (view->world == 0) {
+				target->interior = RE::TESForm::LookupByID<RE::TESObjectCELL>(view->cellOrGrid);
+				if (!target->interior || !target->interior->IsInteriorCell()) {
+					a_reason = std::format("navmesh {}: its interior cell {:08X} isn't in memory", nav.mesh.Describe(), view->cellOrGrid);
+					return nullptr;
+				}
+			} else {
+				target->world = RE::TESForm::LookupByID<RE::TESWorldSpace>(view->world);
+				if (!target->world) {
+					a_reason = std::format("navmesh {}: its worldspace {:08X} isn't in memory", nav.mesh.Describe(), view->world);
+					return nullptr;
+				}
+				target->gridX = static_cast<std::int16_t>(view->cellOrGrid >> 16);
+				target->gridY = static_cast<std::int16_t>(view->cellOrGrid & 0xFFFF);
+			}
+			const std::scoped_lock lock{ g_navLock };
+			return g_navTargets.emplace(key, std::move(target)).first->second;
+		}
+
+		// The navmesh's cell when it is in memory and attached (its navmeshes are then complete), else null.
+		RE::TESObjectCELL* NavCellIfLoaded(const NavTarget& a_target)
+		{
+			RE::TESObjectCELL* cell = a_target.interior;
+			if (!cell) {
+				const RE::NiPoint3 middle{ (static_cast<float>(a_target.gridX) + 0.5f) * ExteriorGrid::kCellSize, (static_cast<float>(a_target.gridY) + 0.5f) * ExteriorGrid::kCellSize, 0.0f };
+				cell = ExteriorCell(a_target.world, middle);
+				if (cell == a_target.world->persistentCell) {
+					return nullptr;  // no such exterior cell in memory
+				}
+			}
+			return cell && cell->IsAttached() ? cell : nullptr;
+		}
+
+		bool IsCellOfTarget(const NavTarget& a_target, const RE::TESObjectCELL* a_cell)
+		{
+			if (!a_cell) {
+				return false;
+			}
+			if (a_target.interior) {
+				return a_cell == a_target.interior;
+			}
+			const auto* data = a_cell->IsInteriorCell() ? nullptr : a_cell->GetRuntimeData().cellData.exterior;
+			return data && a_cell->GetRuntimeData().worldSpace == a_target.world && data->cellX == a_target.gridX && data->cellY == a_target.gridY;
+		}
+
+		void QueueRebuild()
+		{
+			static std::atomic<bool> queued{ false };
+			if (queued.exchange(true)) {
+				return;
+			}
+			SKSE::GetTaskInterface()->AddTask([] {
+				queued.store(false);
+				if (const auto set = Current()) {
+					SKSE::log::info("Door-Navmesh: rebuilding the rules so the doors whose navmesh entry failed use their next entry");
+					InstallRules(set->files);
+				}
+			});
+		}
+
+		NavResolution NavResult(const NavTarget& a_target)
+		{
+			NavResolution out;
+			const auto    state = a_target.state.load(std::memory_order_acquire);
+			if (state == kNavResolved) {
+				out.state = NavResolution::State::kResolved;
+				out.point = { a_target.centroid[0], a_target.centroid[1], a_target.centroid[2] };
+			} else if (state == kNavFailed) {
+				out.state = NavResolution::State::kFailed;
+				out.reason = a_target.reason;
+			}
+			return out;
+		}
+
+		// Looks at the navmesh now if its cell is loaded (a_cell: the cell that has just finished loading, trusted as complete).
+		// Main thread. a_queueRebuild: false when the caller is rebuilding the rules itself.
+		void TryResolveNav(NavTarget& a_target, RE::TESObjectCELL* a_cell, bool a_queueRebuild)
+		{
+			if (a_target.state.load(std::memory_order_acquire) != kNavPending) {
+				return;
+			}
+			RE::TESObjectCELL* cell = IsCellOfTarget(a_target, a_cell) ? a_cell : NavCellIfLoaded(a_target);
+			if (!cell) {
+				return;
+			}
+			auto fail = [&](std::string a_why) {
+				a_target.reason = std::move(a_why);
+				a_target.state.store(kNavFailed, std::memory_order_release);
+				if (a_queueRebuild) {  // (InstallRules logs the reason itself)
+					SKSE::log::warn("{}: {}; entry off", a_target.label, a_target.reason);
+					QueueRebuild();
+				}
+			};
+			const auto* meshes = cell->GetRuntimeData().navMeshes;
+			const RE::NavMesh* mesh = nullptr;
+			if (meshes) {
+				for (const auto& candidate : meshes->navMeshes) {
+					if (candidate && candidate->GetFormID() == a_target.meshId) {
+						mesh = candidate.get();
+						break;
+					}
+				}
+			}
+			if (!mesh) {
+				return fail(std::format("navmesh {} is not among the navmeshes of its cell {} (which has loaded)", a_target.meshText, Name(cell)));
+			}
+			const auto* file = mesh->GetFile(-1);
+			const std::string_view winnerNow = file ? file->GetFilename() : std::string_view{};
+			if (!EqualsNoCase(winnerNow, a_target.winner)) {
+				return fail(std::format("navmesh {} is overridden by {} (winner must be {}); its triangles may be renumbered", a_target.meshText,
+					winnerNow.empty() ? "an unknown plugin" : std::string(winnerNow), a_target.winner));
+			}
+			const auto count = static_cast<std::uint32_t>(mesh->triangles.size());
+			if (a_target.triangle >= count) {
+				return fail(std::format("navmesh {} has {} triangles; triangle {} doesn't exist", a_target.meshText, count, a_target.triangle));
+			}
+			const auto& triangle = mesh->triangles[a_target.triangle];
+			if (triangle.triangleFlags.any(RE::BSNavmeshTriangle::TriangleFlag::kDeleted)) {
+				return fail(std::format("triangle {} of navmesh {} is deleted", a_target.triangle, a_target.meshText));
+			}
+			const auto vertexCount = mesh->vertices.size();
+			if (triangle.vertices[0] >= vertexCount || triangle.vertices[1] >= vertexCount || triangle.vertices[2] >= vertexCount) {
+				return fail(std::format("triangle {} of navmesh {} refers to a vertex that doesn't exist", a_target.triangle, a_target.meshText));
+			}
+			const auto& a = mesh->vertices[triangle.vertices[0]].location;
+			const auto& b = mesh->vertices[triangle.vertices[1]].location;
+			const auto& c = mesh->vertices[triangle.vertices[2]].location;
+			a_target.centroid = { (a.x + b.x + c.x) / 3.0f, (a.y + b.y + c.y) / 3.0f, (a.z + b.z + c.z) / 3.0f };
+			a_target.state.store(kNavResolved, std::memory_order_release);
+			SKSE::log::info("{}: navmesh {} triangle {} (winner {}, as required) is at ({:.1f}, {:.1f}, {:.1f}) in {}; the entry is active now", a_target.label, a_target.meshText,
+				a_target.triangle, winnerNow, a_target.centroid[0], a_target.centroid[1], a_target.centroid[2], Name(cell));
+		}
+
+		// `dr reload` starts over for failed targets (the user may have fixed the load order's cause by then, or the data).
+		void ForgetFailedNavTargets()
+		{
+			const std::scoped_lock lock{ g_navLock };
+			std::erase_if(g_navTargets, [](const auto& item) { return item.second->state.load(std::memory_order_acquire) == kNavFailed; });
 		}
 
 		struct RuleFile
@@ -719,7 +1009,18 @@ namespace Game
 					// The destination.
 					Active entry;
 					entry.rule = rule;
-					if (reason.empty() && rule->cell) {
+					if (reason.empty() && rule->navmesh) {
+						// 0.8: the destination is a navmesh triangle. Cell or worldspace come from the navigation data; the point and the
+						// winner check need the navmesh's data (its cell loaded): resolved now if it is, else when it loads.
+						entry.nav = NavTargetFor(*rule, label, live, reason);
+						if (entry.nav) {
+							TryResolveNav(*entry.nav, nullptr, false);
+							if (entry.nav->state.load(std::memory_order_acquire) == kNavFailed) {
+								reason = entry.nav->reason;
+								entry.nav.reset();
+							}
+						}
+					} else if (reason.empty() && rule->cell) {
 						auto* cell = Resolve<RE::TESObjectCELL>(*rule->cell, live);
 						if (!cell && rule->cellMayBeExterior) {
 							// A patch file's destination may also name a worldspace (the position picks the cell). Worldspaces
@@ -791,7 +1092,17 @@ namespace Game
 					}
 					set->statuses.push_back({ rule, Checks::State::kActive, {}, doorId });
 					std::string destName;
-					if (entry.pending) {
+					if (entry.nav) {
+						if (entry.nav->state.load(std::memory_order_acquire) == kNavResolved) {
+							destName = std::format("navmesh {} triangle {}: {}", entry.nav->meshText, entry.nav->triangle, entry.nav->interior ? Name(entry.nav->interior) : Name(entry.nav->world));
+						} else {
+							SKSE::log::info("{}: navmesh {} triangle {} (winner {}): its cell {} hasn't loaded yet, so the winner and the triangle can't be checked; the entry waits for it", label,
+								entry.nav->meshText, entry.nav->triangle, entry.nav->winner,
+								entry.nav->interior ? Name(entry.nav->interior) : std::format("({}, {}) of {}", entry.nav->gridX, entry.nav->gridY, Name(entry.nav->world)));
+							destName = std::format("navmesh {} triangle {} (waiting for its cell to load)", entry.nav->meshText, entry.nav->triangle);
+							set->navs.push_back(entry.nav);
+						}
+					} else if (entry.pending) {
 						SKSE::log::info("{}: destination cell {} not loaded yet (exterior cells exist only once their area has loaded); the entry waits for it", label,
 							entry.pending->cellText);
 						destName = std::format("cell {} (waiting for it to load)", entry.pending->cellText);
@@ -799,15 +1110,16 @@ namespace Game
 					} else {
 						destName = entry.interior ? Name(entry.interior) : Name(entry.world);
 					}
+					const auto shown = PositionOf(entry);
 					SKSE::log::info("{}: door {:08X} -> {} ({:.1f}, {:.1f}, {:.1f}), placement {}, who {}", label, doorId, destName,
-						rule->position[0], rule->position[1], rule->position[2], Rules::Name(rule->placement), Rules::Name(rule->who));
+						shown.x, shown.y, shown.z, Rules::Name(rule->placement), Rules::Name(rule->who));
 					set->byDoor.emplace(doorId, std::move(entry));
 				}
 		}
 		summary.doors = set->byDoor.size();
 		LogReturnDoors(*set);
 		SKSE::log::info("Rules: {} file(s), {} entr(ies) read, {} door(s) redirected ({} waiting for their cell to load), {} entr(ies) not used; trace {}", summary.files,
-			summary.entries, summary.doors, set->pendings.size(), summary.skipped, g_settings.trace ? "on" : "off");
+			summary.entries, summary.doors, set->pendings.size() + set->navs.size(), summary.skipped, g_settings.trace ? "on" : "off");
 		set->files = std::move(a_files);
 		{
 			const std::scoped_lock lock{ g_setLock };
@@ -828,6 +1140,7 @@ namespace Game
 
 	Summary LoadRules()
 	{
+		ForgetFailedNavTargets();
 		auto files = ReadAll();
 		for (const auto& file : files) {
 			for (const auto& error : file.errors) {
@@ -840,6 +1153,7 @@ namespace Game
 	ReloadReport ReloadAll()
 	{
 		ReloadReport report;
+		ForgetFailedNavTargets();
 		auto         files = ReadAll();
 		for (const auto& file : files) {
 			report.errors.insert(report.errors.end(), file.errors.begin(), file.errors.end());
@@ -862,6 +1176,7 @@ namespace Game
 	ReloadReport ReloadPatch(const std::string& a_name)
 	{
 		ReloadReport report;
+		ForgetFailedNavTargets();
 		const auto   before = Current();
 		auto         files = before ? before->files : std::vector<ParsedFile>{};
 		const auto   known = std::ranges::find_if(files, [&](const ParsedFile& f) { return f.ini && EqualsNoCase(f.patch, a_name); });
@@ -911,6 +1226,21 @@ namespace Game
 		return report;
 	}
 
+	NavResolution ResolveNavigation(const std::shared_ptr<NavTarget>& a_target, RE::TESObjectCELL* a_cell)
+	{
+		if (!a_target) {
+			return {};
+		}
+		TryResolveNav(*a_target, a_cell, true);
+		return NavResult(*a_target);
+	}
+
+	std::string WinnerOf(const RE::TESForm* a_form)
+	{
+		const auto* file = a_form ? a_form->GetFile(-1) : nullptr;
+		return file ? std::string(file->GetFilename()) : std::string();
+	}
+
 	std::optional<ActiveEntry> ActiveFor(RE::FormID a_door)
 	{
 		const auto set = Current();
@@ -940,7 +1270,30 @@ namespace Game
 		info.pending = IsPending(active);
 		info.interior = DestInterior(active);
 		info.world = DestWorld(active);
-		info.position = active.rule->position;
+		{
+			const auto position = PositionOf(active);
+			info.position = { position.x, position.y, position.z };
+		}
+		if (active.nav) {
+			RuleInfo::NavInfo nav;
+			nav.mesh = active.nav->meshText;
+			nav.triangle = active.nav->triangle;
+			nav.winner = active.nav->winner;
+			nav.approx = { active.nav->approx.x, active.nav->approx.y, active.nav->approx.z };
+			switch (active.nav->state.load(std::memory_order_acquire)) {
+			case kNavResolved:
+				nav.state = "resolved";
+				nav.point = active.nav->centroid;
+				break;
+			case kNavFailed:
+				nav.state = "failed: " + active.nav->reason;
+				break;
+			default:
+				nav.state = "waiting for its cell to load";
+				break;
+			}
+			info.nav = std::move(nav);
+		}
 		info.placement = std::string(Rules::Name(active.rule->placement));
 		info.who = std::string(Rules::Name(active.rule->who));
 		info.prompt = active.rule->prompt;
@@ -976,8 +1329,36 @@ namespace Game
 			return std::nullopt;
 		}
 
-		auto* interior = DestInterior(active);
-		auto* world = DestWorld(active);
+		auto*                      interior = DestInterior(active);
+		auto*                      world = DestWorld(active);
+		RE::NiPoint3               position = PositionOf(active);
+		std::shared_ptr<NavTarget> navPending;
+		if (active.nav && !interior && !world) {
+			// A Door-Navmesh entry whose triangle isn't known yet. The player can look now (main thread); an NPC's use runs on an AI thread,
+			// where the game's data isn't ours to read, so the door works normally for it this time.
+			if (isPlayer) {
+				TryResolveNav(*active.nav, nullptr, true);
+				interior = DestInterior(active);
+				world = DestWorld(active);
+				position = PositionOf(active);
+			}
+			if (!interior && !world) {
+				const auto state = active.nav->state.load(std::memory_order_acquire);
+				if (!isPlayer || state == kNavFailed) {
+					if (!active.nav->doorLogged.exchange(true)) {
+						SKSE::log::info("{}: door {}: navmesh {} triangle {} {}; door works normally this time", rule.Label(), Name(a_door), active.nav->meshText,
+							active.nav->triangle, state == kNavFailed ? "failed its checks" : "isn't resolved yet (its cell hasn't loaded)");
+					}
+					return std::nullopt;
+				}
+				// The player: go to the navmesh's cell, at its approximate location; the triangle's centroid is set once that cell has loaded.
+				interior = active.nav->interior;
+				world = active.nav->world;
+				navPending = active.nav;
+				SKSE::log::info("{}: door {}: navmesh {} triangle {} isn't resolved yet; sending the player to its cell at the approximate location ({:.1f}, {:.1f}, {:.1f}), the triangle's centroid follows once the cell has loaded",
+					rule.Label(), Name(a_door), active.nav->meshText, active.nav->triangle, position.x, position.y, position.z);
+			}
+		}
 		if (active.pending && !interior && !world) {
 			// The exterior destination cell wasn't loaded when the rules were read: look again now (a form-ID lookup only).
 			ResolvePending(*active.pending, nullptr);
@@ -996,7 +1377,8 @@ namespace Game
 		decision.rule = active.rule;
 		decision.interior = interior;
 		decision.world = world;
-		decision.position = { rule.position[0], rule.position[1], rule.position[2] };
+		decision.position = position;
+		decision.navPending = std::move(navPending);
 		float heading = rule.angleDegrees ? Radians(*rule.angleDegrees) : 0.0f;
 		if (rule.compassDegrees) {
 			// A compass letter: the world heading is the letter plus the cell's north rotation. An interior that isn't loaded
@@ -1142,7 +1524,7 @@ namespace Game
 		if (rule.prompt && !rule.prompt->empty()) {
 			return PromptName{ *rule.prompt, true };
 		}
-		const RE::NiPoint3 position{ rule.position[0], rule.position[1], rule.position[2] };
+		const auto position = PositionOf(active);
 		if (auto name = AutomaticName(interior, interior ? nullptr : world, position)) {
 			return PromptName{ std::move(*name), false };
 		}
@@ -1224,7 +1606,7 @@ namespace Game
 			decision.rule = a_active.rule;
 			decision.interior = DestInterior(a_active);
 			decision.world = DestWorld(a_active);
-			decision.position = { rule.position[0], rule.position[1], rule.position[2] };
+			decision.position = PositionOf(a_active);
 			return decision;
 		}
 	}
@@ -1382,6 +1764,21 @@ namespace Game
 			{
 				if (a_event && a_event->cell) {
 					const auto set = Current();
+					if (set && !set->navs.empty()) {
+						// 0.8: a Door-Navmesh entry whose navmesh is in the cell that has just loaded: read it now.
+						for (const auto& nav : set->navs) {
+							if (nav->state.load(std::memory_order_acquire) == kNavPending && IsCellOfTarget(*nav, a_event->cell)) {
+								TryResolveNav(*nav, a_event->cell, true);
+								if (nav->state.load(std::memory_order_acquire) == kNavResolved) {
+									for (const auto& [doorId, active] : set->byDoor) {
+										if (active.nav == nav) {
+											LogReturnDoor(*set, doorId, active);
+										}
+									}
+								}
+							}
+						}
+					}
 					if (set && !set->pendings.empty()) {
 						for (const auto& pending : set->pendings) {
 							if (pending->cellId == a_event->cell->GetFormID() && ResolvePending(*pending, a_event->cell)) {
@@ -1597,7 +1994,16 @@ namespace Game
 			if (status.state == Checks::State::kActive) {
 				if (const auto it = set->byDoor.find(status.doorId); it != set->byDoor.end() && it->second.rule == status.rule) {
 					const auto& active = it->second;
-					if (IsPending(active)) {
+					if (active.nav) {
+						TryResolveNav(*active.nav, nullptr, true);  // the navmesh may be loaded by now
+						if (active.nav->state.load(std::memory_order_acquire) == kNavFailed) {
+							e.state = Checks::State::kInvalid;
+							e.reason = active.nav->reason;
+						} else if (IsPending(active)) {
+							e.state = Checks::State::kPending;
+							e.navPending = std::format("navmesh {} triangle {} (winner {})", active.nav->meshText, active.nav->triangle, active.nav->winner);
+						}
+					} else if (IsPending(active)) {
 						e.state = Checks::State::kPending;
 						e.destCellToken = active.pending->cellText;
 					}

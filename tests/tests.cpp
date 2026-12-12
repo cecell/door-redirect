@@ -799,6 +799,134 @@ int main()
 		Check(listed.size() == 1 && listed[0].valid && listed[0].door == "0x1~A.esm" && listed[0].destination == "0x10~A.esm", "format: list-entries still reads an entry with who");
 	}
 
+	// --- 0.8: Door-Navmesh entries.
+	{
+		const auto one = [](std::string_view a_text) { return PatchFile::Parse(a_text, "nav_DOOR.ini"); };
+		const std::string good = "Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:USSEP.esp";
+
+		auto r = one(good + "\n");
+		Check(r.errors.empty() && r.rules.size() == 1, "navmesh: the basic entry parses");
+		if (r.rules.size() == 1) {
+			const auto& rule = r.rules[0];
+			Check(rule.navmesh && rule.navmesh->mesh.localId == 0x7A2B1 && rule.navmesh->mesh.plugin == "Skyrim.esm" && rule.navmesh->triangle == 12 &&
+					  rule.navmesh->winner == "USSEP.esp",
+				"navmesh: navmesh, triangle and winner are read");
+			Check(rule.door.localId == 0x16072 && rule.door.plugin == "Skyrim.esm" && !rule.cell && !rule.world, "navmesh: the door is read; there is no cell or worldspace");
+			Check(rule.ini && rule.index == 1 && rule.placement == Rules::Placement::kNavmesh && rule.who == Rules::Who::kAll && !rule.angleDegrees && !rule.compassDegrees &&
+					  rule.tiltDegrees == 0.0f && !rule.prompt && rule.whenText.empty(),
+				"navmesh: defaults (placement navmesh, who all, no angle)");
+		}
+
+		// The same optionals as Door: angle number or compass letter, tilt, placement, then named fields in any order.
+		r = one(good + "|90|-10|safe\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].angleDegrees && *r.rules[0].angleDegrees == 90.0f && r.rules[0].tiltDegrees == -10.0f &&
+				  r.rules[0].placement == Rules::Placement::kSafe,
+			"navmesh: angle, tilt and placement follow winner");
+		r = one(good + "|SW\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].compassDegrees && *r.rules[0].compassDegrees == 225.0f, "navmesh: a compass letter is an angle");
+		r = one(good + "||5|exact\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && !r.rules[0].angleDegrees && r.rules[0].tiltDegrees == 5.0f && r.rules[0].placement == Rules::Placement::kExact,
+			"navmesh: an empty angle is skipped");
+		r = one(good + "|who:npcs\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kNpcs && !r.rules[0].angleDegrees, "navmesh: who right after winner");
+		r = one(good + "|N|0|ground|prompt: Down we go |who:player\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kPlayer && r.rules[0].prompt && *r.rules[0].prompt == "Down we go" &&
+				  r.rules[0].placement == Rules::Placement::kGround && r.rules[0].compassDegrees && *r.rules[0].compassDegrees == 0.0f,
+			"navmesh: all optionals and both named fields in any order");
+		r = one("DOOR-NAVMESH =  0x1 ~ A.esm | edid:Mesh_1 ~ B.esp | 0 | WINNER : C.esl \n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].door.localId == 1 && r.rules[0].navmesh && r.rules[0].navmesh->mesh.IsEditorId() &&
+				  r.rules[0].navmesh->mesh.editorId == "Mesh_1" && r.rules[0].navmesh->triangle == 0 && r.rules[0].navmesh->winner == "C.esl",
+			"navmesh: key, spaces and case are tolerated; an editor ID navmesh and triangle 0 parse");
+		r = one("Door-Navmesh = edid:MyDoor~A.esp|0x5~A.esm|65534|winner:A.esm\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].door.IsEditorId() && r.rules[0].navmesh->triangle == 65534, "navmesh: an editor ID door; the highest triangle");
+
+		// Braces and several lines, as for Door.
+		r = one("Door-Navmesh = {\n  0x16072~Skyrim.esm|\n  ; the navmesh in front of the door\n  0x7A2B1~Skyrim.esm|12|\n  winner:USSEP.esp|\n  SE|0|safe\n  |who:npcs\n}\n" + good + "\n");
+		Check(r.errors.empty() && r.rules.size() == 2 && r.rules[0].index == 1 && r.rules[1].index == 9 && r.rules[0].placement == Rules::Placement::kSafe &&
+				  r.rules[0].who == Rules::Who::kNpcs && r.rules[0].compassDegrees && *r.rules[0].compassDegrees == 135.0f && r.rules[0].navmesh && r.rules[0].navmesh->triangle == 12,
+			"navmesh: a braced multi-line entry, comments inside, and the next entry's line number");
+		r = one("Door-Navmesh = { 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|3|winner:A.esp|who:player }\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kPlayer, "navmesh: a one-line brace entry");
+
+		// Errors: winner is required, and everything else that is malformed.
+		const auto fails = [&](std::string_view a_text, std::string_view a_what) {
+			const auto e = one(std::string(a_text) + "\n");
+			return e.rules.empty() && e.errors.size() == 1 && e.errors[0].find(a_what) != std::string::npos;
+		};
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12", "winner:<plugin> field is required"), "navmesh: a missing winner is an error (3 fields)");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|90", "winner:<plugin> field is required"), "navmesh: an angle where winner belongs is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|who:npcs", "winner:<plugin> field is required"), "navmesh: a named field other than winner in its place is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|who:npcs|winner:A.esp", "winner:<plugin> field is required"), "navmesh: winner can't come after other fields");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:", "winner must be a plugin file name"), "navmesh: an empty winner is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:USSEP", "winner must be a plugin file name"), "navmesh: a winner without .esp/.esm/.esl is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp|winner:B.esp", "unknown named field 'winner:'"), "navmesh: winner twice is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|twelve|winner:A.esp", "triangle must be a whole number"), "navmesh: a non-numeric triangle is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|-1|winner:A.esp", "triangle must be a whole number"), "navmesh: a negative triangle is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|65535|winner:A.esp", "triangle must be a whole number from 0 to 65534"), "navmesh: triangle 65535 is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|1.5|winner:A.esp", "triangle must be a whole number"), "navmesh: a fractional triangle is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1|12|winner:A.esp", "navmesh must be"), "navmesh: a navmesh without a plugin is an error");
+		Check(fails("Door-Navmesh = 0x16072|0x7A2B1~Skyrim.esm|12|winner:A.esp", "door must be"), "navmesh: a door without a plugin is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp|nope", "angle must be"), "navmesh: a bad angle is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp|N|0|fly", "placement must be"), "navmesh: a bad placement is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp|N|0|safe|extra", "too many fields"), "navmesh: a fourth optional positional field is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp|who:npcs|N", "must be last"), "navmesh: a positional field after a named one is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp|who:everyone", "who must be all, player or npcs"), "navmesh: a bad who is an error");
+		Check(fails("Door-Navmesh = IS:A.esp|0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp", "doesn't support conditions"), "navmesh: conditions are not supported (for now)");
+		Check(fails("Door-Navmesh = ", "winner:<plugin> field is required"), "navmesh: an empty entry is an error");
+		Check(fails("Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp|0x5~A.esm|1|2", "angle must be"), "navmesh: a Door's fields are not a Door-Navmesh's");
+
+		// Door and Door-Navmesh in one file, each with its own line; a bad one doesn't stop the others.
+		r = one("Door = 0x1~A.esm|1|2|3|0x10~A.esm\nDoor-Navmesh = 0x2~A.esm|0x3~A.esm|1|90\nDoor-Navmesh = 0x4~A.esm|0x3~A.esm|1|winner:A.esm\n");
+		Check(r.rules.size() == 2 && r.errors.size() == 1 && r.errors[0].find("nav_DOOR.ini line 2") != std::string::npos && r.rules[1].index == 3 && r.rules[1].navmesh,
+			"navmesh: mixed with Door entries; the error names its line");
+		r = one("Door-Conditional = IS:A.esp|0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:A.esp\n");
+		Check(r.rules.empty() && r.errors.size() == 1, "navmesh: Door-Conditional doesn't take navmesh fields");
+
+		// What is printed for the author, and what the entry list shows.
+		Check(PatchFile::NavmeshFragment("0x7A2B1~Skyrim.esm", 12, "USSEP.esp") == "navmesh 0x7A2B1~Skyrim.esm triangle 12 (winner: USSEP.esp)", "navmesh: the paste-ready fragment");
+		Check(PatchFile::NavmeshFields("0x7A2B1~Skyrim.esm", 12, "USSEP.esp") == "0x7A2B1~Skyrim.esm|12|winner:USSEP.esp", "navmesh: the paste-ready entry fields");
+		const auto pasted = one("Door-Navmesh = 0x1~A.esm|" + PatchFile::NavmeshFields("0x7A2B1~Skyrim.esm", 12, "USSEP.esp") + "\n");
+		Check(pasted.errors.empty() && pasted.rules.size() == 1 && pasted.rules[0].navmesh && pasted.rules[0].navmesh->triangle == 12, "navmesh: the pasted fields parse");
+
+		const std::string file = "; the cellar door\nDoor-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:USSEP.esp|SE\nDoor = 0x1~A.esm|1|2|3|0x10~A.esm\n"
+								 "Door-Navmesh = {\n 0x2~A.esm|\n 0x3~A.esm|7|winner:B.esp\n}\nDoor-Navmesh = 0x2~A.esm|nonsense\n";
+		const auto entries = PatchFile::ListEntries(file);
+		Check(PatchFile::CountEntries(file) == 4 && entries.size() == 4, "navmesh: CountEntries and ListEntries count Door-Navmesh entries");
+		if (entries.size() == 4) {
+			Check(entries[0].navmesh && !entries[0].conditional && entries[0].valid && entries[0].note == "the cellar door" && entries[0].door == "0x16072~Skyrim.esm",
+				"navmesh: ListEntries marks the entry");
+			Check(PatchFile::EntryLine(entries[0]) == "1. line 2  ON  Door-Navmesh  0x16072~Skyrim.esm -> navmesh 0x7A2B1~Skyrim.esm triangle 12 (winner: USSEP.esp)  ; the cellar door",
+				"navmesh: EntryLine shows navmesh, triangle and winner");
+			Check(!entries[1].navmesh && entries[1].valid, "navmesh: a Door entry is not marked");
+			Check(entries[2].navmesh && entries[2].valid && PatchFile::EntryLine(entries[2]) == "3. line 4  ON  Door-Navmesh  0x2~A.esm -> navmesh 0x3~A.esm triangle 7 (winner: B.esp)",
+				"navmesh: a braced Door-Navmesh is listed");
+			Check(entries[3].navmesh && !entries[3].valid && PatchFile::EntryLine(entries[3]).find("cannot be read") != std::string::npos, "navmesh: an unreadable one says so");
+		}
+		const auto off = PatchFile::SetEntry(file, 1, false);
+		Check(off.ok && off.changed && off.content.find(";OFF Door-Navmesh = 0x16072~Skyrim.esm|0x7A2B1~Skyrim.esm|12|winner:USSEP.esp|SE\n") != std::string::npos,
+			"navmesh: an entry can be switched off");
+		const auto offParsed = one(off.content);
+		Check(offParsed.rules.size() == 2 && offParsed.errors.size() == 1, "navmesh: a switched-off entry is a comment to the parser");
+		const auto back = PatchFile::SetEntry(off.content, 1, true);
+		Check(back.ok && back.changed && back.content == file, "navmesh: switching it back on restores the file");
+
+		// dr check: a pending navmesh entry is a note, an invalid one a problem.
+		Checks::Input input;
+		Checks::Entry pending;
+		pending.file = "nav_DOOR.ini"; pending.line = 2; pending.doorToken = "0x16072~Skyrim.esm"; pending.state = Checks::State::kPending;
+		pending.navPending = "navmesh 0x7A2B1~Skyrim.esm triangle 12 (winner USSEP.esp)";
+		Checks::Entry invalid;
+		invalid.file = "nav_DOOR.ini"; invalid.line = 3; invalid.doorToken = "0x16073~Skyrim.esm"; invalid.state = Checks::State::kInvalid;
+		invalid.reason = "navmesh 0x7A2B1~Skyrim.esm is overridden by X.esp (winner must be Y.esp); its triangles may be renumbered";
+		input.entries = { pending, invalid };
+		const auto checked = Checks::Run(input);
+		Check(checked.entries == 2 && checked.notes == 1 && checked.problems == 1 && checked.lines.size() == 2 &&
+				  checked.lines[0].text.find("navmesh 0x7A2B1~Skyrim.esm triangle 12 (winner USSEP.esp)") != std::string::npos && checked.lines[0].text.find("hasn't been checked") == std::string::npos &&
+				  checked.lines[0].text.find("haven't been checked") != std::string::npos &&
+				  checked.lines[1].text.find("is overridden by X.esp (winner must be Y.esp)") != std::string::npos,
+			"navmesh: dr check notes a pending entry and reports a failed one");
+	}
+
 	// --- 0.7: patch checks (the game-free analysis).
 	{
 		// Cells: 1 an exterior (Tamriel's grid cell), 100 interior "Inn", 200 interior "Cellar", 300 interior "Shop", 5 and 6 exteriors.

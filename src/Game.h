@@ -59,6 +59,12 @@ namespace Game
 	// door is used and on every reload).
 	void InstallCellEvents();
 
+	// 0.8 Door-Navmesh: the run-time state of one navmesh triangle destination (opaque here; Game.cpp). Shared by every entry that
+	// names the same navmesh, triangle and winner, and kept for the session. Its destination cell or worldspace is known from
+	// the navigation data (NAVI) right away; the arrival point and the winner check need the navmesh's data, which the game has
+	// only once the navmesh's cell has loaded.
+	struct NavTarget;
+
 	// What a door does instead, for one use by one actor. Holds its rule, so a pending NPC fix outlives a reload.
 	struct Decision
 	{
@@ -69,7 +75,28 @@ namespace Game
 		RE::NiPoint3                       angle;                // radians (x tilt, y, z heading)
 		std::optional<float>               compassDegrees;       // heading is a compass letter: recomputed once the cell is loaded
 		bool                               applyFacing{ false }; // player: set heading and tilt again at the end of the move (patch-file entries)
+		std::shared_ptr<NavTarget>         navPending;           // 0.8 player, Door-Navmesh whose triangle isn't known yet: `position` is the navmesh's approximate location, the real point is set when the cell has loaded
 	};
+
+	// 0.8: tries to resolve a Door-Navmesh target now (main thread): finds the navmesh in its cell if that cell is loaded, checks the
+	// winner and the triangle and computes the centroid. a_cell: the cell that has just loaded, if the caller knows. Failing marks the
+	// entry invalid (logged) and queues a rebuild of the rules so the door's next entry is tried.
+	struct NavResolution
+	{
+		enum class State
+		{
+			kPending,   // the navmesh's cell isn't loaded (yet)
+			kResolved,  // `point` is the triangle's centroid
+			kFailed     // `reason` says why (winner, triangle ...)
+		};
+		State        state{ State::kPending };
+		RE::NiPoint3 point;
+		std::string  reason;
+	};
+	NavResolution ResolveNavigation(const std::shared_ptr<NavTarget>& a_target, RE::TESObjectCELL* a_cell = nullptr);
+
+	// The plugin whose version of a form won (the last file of its source files), "" if none. For `dr navm-check` and `dr whereami`.
+	std::string WinnerOf(const RE::TESForm* a_form);
 
 	// nullopt = the door behaves normally. Checks the door's state each time (deleted, below minZ,
 	// moved away from doorPosition) and whether the rule applies to this actor. Logs when bTrace is on.
@@ -154,6 +181,17 @@ namespace Game
 		std::string          placement;
 		std::string          who;
 		std::optional<std::string> prompt;  // the entry's prompt:<text>, if any
+		// 0.8 Door-Navmesh entries
+		struct NavInfo
+		{
+			std::string                mesh;      // "0x7A2B1~Skyrim.esm" as written
+			std::uint32_t              triangle{ 0 };
+			std::string                winner;
+			std::string                state;     // "resolved", "waiting for its cell to load" or "failed: <why>"
+			std::optional<std::array<float, 3>> point;  // the centroid, once known
+			std::array<float, 3>       approx{};  // the navigation data's approximate location of the navmesh
+		};
+		std::optional<NavInfo> nav;
 	};
 	std::optional<RuleInfo> RuleFor(RE::FormID a_door);
 

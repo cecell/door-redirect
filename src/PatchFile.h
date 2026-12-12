@@ -9,8 +9,10 @@ namespace PatchFile
 	constexpr std::size_t kMaxConditions = 10;
 	constexpr int         kPerPage = 20;
 	inline constexpr std::string_view kSuffix = "_DOOR.ini";
+	// 0.8: a navmesh's triangle index is 16 bits (0xFFFF is "none" in the engine's edge links), so 65534 is the highest.
+	inline constexpr std::uint32_t kMaxTriangle = 65534;
 
-	// Every Door / Door-Conditional entry of a file, in order. A bad entry is reported (file, line, why) and skipped.
+	// Every Door / Door-Conditional / Door-Navmesh entry of a file, in order. A bad entry is reported (file, line, why) and skipped.
 	// Rule::index is the entry's line number, Rule::ini is set.
 	Rules::ParseResult Parse(std::string_view a_text, std::string_view a_fileName);
 
@@ -31,6 +33,12 @@ namespace PatchFile
 		std::string prompt;        // 0.7b: the door prompt's text; written as a last `prompt:<text>` field only when not empty
 	};
 	std::string FormatEntry(const EntryFields& a_entry);
+
+	// 0.8: what `dr navm-check` and `dr whereami` print for the navmesh triangle under the player, ready to paste:
+	// "navmesh 0x7A2B1~Skyrim.esm triangle 12 (winner: USSEP.esp)", and the same as the fields of a Door-Navmesh entry:
+	// "0x7A2B1~Skyrim.esm|12|winner:USSEP.esp".
+	std::string NavmeshFragment(std::string_view a_meshToken, std::uint32_t a_triangle, std::string_view a_winner);
+	std::string NavmeshFields(std::string_view a_meshToken, std::uint32_t a_triangle, std::string_view a_winner);
 
 	// 0.7b `dr set-prompt <text>`: "" if the text can be written to an entry, else why not (for "DR: The prompt <why>."). The text
 	// is as typed (the caller trims it): an entry's fields are separated by '|', and one entry is one line.
@@ -84,7 +92,7 @@ namespace PatchFile
 	// What switching an entry off puts in front of every one of its lines. A line like that is a comment to the parser.
 	inline constexpr std::string_view kOffPrefix = ";OFF ";
 
-	// One Door / Door-Conditional entry of a file, as listed by `dr list-entries`. Switched-off entries (every line prefixed
+	// One Door / Door-Conditional / Door-Navmesh entry of a file, as listed by `dr list-entries`. Switched-off entries (every line prefixed
 	// with kOffPrefix) are listed too, so the numbers don't change when an entry is toggled.
 	struct EntryInfo
 	{
@@ -93,7 +101,8 @@ namespace PatchFile
 		std::size_t lastLine{ 0 };
 		bool        on{ true };
 		bool        conditional{ false };  // the key is Door-Conditional
-		bool        valid{ false };        // the fields could be read (door, x, y, z and destination are there)
+		bool        navmesh{ false };      // 0.8: the key is Door-Navmesh; then `destination` is "navmesh <mesh> triangle <n> (winner: <plugin>)" and x, y, z are empty
+		bool        valid{ false };        // the fields could be read (door, x, y, z and destination are there; Door-Navmesh: door, navmesh, triangle and winner)
 		std::string door, destination, x, y, z;  // as written
 		std::string conditions;                  // "IS:A.esp, NOT:B.esp" (as written), empty if none
 		std::string note;                        // the comment line directly above the entry, without its ';'

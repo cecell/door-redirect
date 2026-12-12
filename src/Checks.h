@@ -73,6 +73,7 @@ namespace Checks
 		std::uint32_t destInterior{ 0 };  // interior cell the entry leads into (0 = exterior or unknown)
 		std::string   destName;           // that cell or the worldspace, for messages
 		std::string   destCellToken;      // the destination as written, for a pending entry
+		std::string   navPending;         // 0.8 a pending Door-Navmesh entry: "navmesh 0x.. triangle N (winner X)" (set instead of destCellToken)
 		// (b) the doors known to stand in the destination interior: nullopt = can't tell (the cell isn't loaded and nothing known stands in it)
 		std::optional<std::size_t> destDoors;
 		// (d) an entry that names an exterior cell: that cell's grid (nullopt = the cell isn't known) and the one the position falls in

@@ -453,7 +453,21 @@ namespace Console
 			}
 			const auto probe = Placement::ProbeNavmesh(cell, position);
 			if (probe.on) {
-				Print("DR: Current position is on a NAVM triangle.");
+				std::string text = "DR: Current position is on a NAVM triangle.";
+				// 0.8: which one, ready to paste into a Door-Navmesh entry.
+				const auto hit = Placement::FindNavmeshTriangle(cell, position);
+				if (hit.on) {
+					const auto token = Game::FormToken(RE::TESForm::LookupByID(hit.mesh));
+					const auto mesh = token.empty() ? Game::TokenOfFormId(hit.mesh) : token;
+					const auto winner = Game::WinnerOf(RE::TESForm::LookupByID(hit.mesh));
+					if (mesh.empty() || winner.empty()) {
+						text += "\nDR: Its navmesh form couldn't be named, so there is nothing to paste.";
+					} else {
+						text += "\nDR: " + PatchFile::NavmeshFragment(mesh, hit.triangle, winner);
+						text += "\nDR: Door-Navmesh fields (door|navmesh|triangle|winner): <door>|" + PatchFile::NavmeshFields(mesh, hit.triangle, winner);
+					}
+				}
+				Print(text);
 			} else if (!probe.any) {
 				Print("DR: Current position not on a NAVM triangle. This cell has no NAVM triangles loaded.");
 			} else {
@@ -851,7 +865,9 @@ namespace Console
 			const auto hit = Placement::FindNavmeshTriangle(cell, position);
 			if (hit.on) {
 				const auto token = Game::FormToken(RE::TESForm::LookupByID(hit.mesh));
-				text += std::format("\nDR: navm: yes, {}, triangle {}", token.empty() ? Game::TokenOfFormId(hit.mesh) : token, hit.triangle);
+				const auto meshToken = token.empty() ? Game::TokenOfFormId(hit.mesh) : token;
+				const auto winner = Game::WinnerOf(RE::TESForm::LookupByID(hit.mesh));
+				text += std::format("\nDR: navm: yes, {}, triangle {}{}", meshToken, hit.triangle, winner.empty() ? std::string() : std::format(" (winner: {})", winner));
 			} else {
 				text += "\nDR: navm: no";
 			}
@@ -1417,10 +1433,24 @@ namespace Console
 		// DoorRedirect's own entry, and the NPC planner's view.
 		if (const auto rule = Game::RuleFor(a_door)) {
 			const auto& e = rule->entry;
-			lines.push_back(std::format("DR: DoorRedirect: used entry {} {} {}; destination {} ({}, {}, {}), placement {}, who {}", e.file, e.ini ? "line" : "rule", e.index,
-				PlaceText(rule->interior, rule->world), PatchFile::Fixed2(rule->position[0]), PatchFile::Fixed2(rule->position[1]), PatchFile::Fixed2(rule->position[2]),
-				rule->placement, rule->who));
-			if (rule->pending) {
+			if (rule->nav) {
+				// 0.8 Door-Navmesh: what the entry names, and what is known of it so far.
+				const auto& n = *rule->nav;
+				lines.push_back(std::format("DR: DoorRedirect: used entry {} {} {}; Door-Navmesh {}, placement {}, who {}", e.file, e.ini ? "line" : "rule", e.index,
+					PatchFile::NavmeshFragment(n.mesh, n.triangle, n.winner), rule->placement, rule->who));
+				if (n.point) {
+					lines.push_back(std::format("DR: Door-Navmesh: resolved: the triangle's centroid is {} in {}", PosText(RE::NiPoint3{ (*n.point)[0], (*n.point)[1], (*n.point)[2] }),
+						PlaceText(rule->interior, rule->world)));
+				} else {
+					lines.push_back(std::format("DR: Door-Navmesh: {}; the navigation data puts the navmesh near ({}, {}, {})", n.state, PatchFile::Fixed2(n.approx[0]),
+						PatchFile::Fixed2(n.approx[1]), PatchFile::Fixed2(n.approx[2])));
+				}
+			} else {
+				lines.push_back(std::format("DR: DoorRedirect: used entry {} {} {}; destination {} ({}, {}, {}), placement {}, who {}", e.file, e.ini ? "line" : "rule", e.index,
+					PlaceText(rule->interior, rule->world), PatchFile::Fixed2(rule->position[0]), PatchFile::Fixed2(rule->position[1]), PatchFile::Fixed2(rule->position[2]),
+					rule->placement, rule->who));
+			}
+			if (rule->pending && !rule->nav) {
 				lines.push_back("DR: DoorRedirect: its destination cell hasn't loaded yet, so the door works normally for now (pending)");
 			}
 			if (!Game::PlannerHookWanted()) {
