@@ -62,6 +62,7 @@ namespace Rules
 		bool                    cellMayBeExterior{ false };  // INI: "cell" may name an interior cell, an exterior cell (-> its worldspace) or a worldspace itself
 		Placement              placement{ Placement::kNavmesh };
 		Who                     who{ Who::kAll };
+		std::optional<std::string> prompt;  // INI `prompt:<text>` (0.7b): the text the player's door prompt and the map tooltip show instead of the destination's name
 
 		[[nodiscard]] std::string Label() const;  // "file.json rule 3 (name)"
 	};

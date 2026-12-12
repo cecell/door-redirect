@@ -181,6 +181,20 @@ namespace PatchFile
 			return std::variant<std::string, std::string>(std::in_place_index<0>, std::move(expr));
 		}
 
+		// "<key>:<value>" with a key of letters, digits, '_' or '-': a named field (0.7). Both parts trimmed.
+		std::optional<std::pair<std::string_view, std::string_view>> SplitNamed(std::string_view a_field)
+		{
+			const auto colon = a_field.find(':');
+			if (colon == std::string_view::npos) {
+				return std::nullopt;
+			}
+			const auto key = Trim(a_field.substr(0, colon));
+			if (key.empty() || !std::ranges::all_of(key, [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-'; })) {
+				return std::nullopt;
+			}
+			return std::pair{ key, Trim(a_field.substr(colon + 1)) };
+		}
+
 		struct Entry
 		{
 			std::optional<Rules::Rule> rule;
@@ -223,8 +237,16 @@ namespace PatchFile
 				return fail(std::format("too many conditions ({}, at most {})", conditions, kMaxConditions));
 			}
 			const std::span<const std::string> rest(fields.data() + pos, fields.size() - pos);
-			if (rest.size() < 5 || rest.size() > 8) {
-				return fail(std::format("expected <door>|<x>|<y>|<z>|<destination cell>[|<angle>[|<tilt>[|<placement>]]], got {} field(s)", rest.size()));
+			// 0.7: named fields `<key>:<value>` follow the positional ones. The first field after the 5th that looks like one starts them.
+			std::size_t positional = rest.size();
+			for (std::size_t i = 5; i < rest.size(); ++i) {
+				if (SplitNamed(rest[i])) {
+					positional = i;
+					break;
+				}
+			}
+			if (positional < 5 || positional > 8) {
+				return fail(std::format("expected <door>|<x>|<y>|<z>|<destination cell>[|<angle>[|<tilt>[|<placement>]]][|who:<all|player|npcs>], got {} field(s)", positional));
 			}
 
 			Rules::Rule rule;
@@ -259,7 +281,7 @@ namespace PatchFile
 			} else {
 				return fail(std::format("destination (cell or worldspace) must be 0x<hex>~<plugin> or edid:<editor id>~<plugin> (got '{}')", rest[4]));
 			}
-			if (rest.size() > 5 && !rest[5].empty()) {
+			if (positional > 5 && !rest[5].empty()) {
 				if (const auto compass = ParseCompass(rest[5])) {
 					rule.compassDegrees = *compass;
 				} else if (const auto angle = ParseNumber(rest[5])) {
@@ -268,14 +290,14 @@ namespace PatchFile
 					return fail(std::format("angle must be a number or N, NE, E, SE, S, SW, W, NW (got '{}')", rest[5]));
 				}
 			}
-			if (rest.size() > 6 && !rest[6].empty()) {
+			if (positional > 6 && !rest[6].empty()) {
 				if (const auto tilt = ParseNumber(rest[6])) {
 					rule.tiltDegrees = *tilt;
 				} else {
 					return fail(std::format("tilt must be a number (got '{}')", rest[6]));
 				}
 			}
-			if (rest.size() > 7 && !rest[7].empty()) {
+			if (positional > 7 && !rest[7].empty()) {
 				const auto& p = rest[7];
 				if (EqualsNoCase(p, "navmesh")) {
 					rule.placement = Rules::Placement::kNavmesh;
@@ -287,6 +309,41 @@ namespace PatchFile
 					rule.placement = Rules::Placement::kSafe;
 				} else {
 					return fail(std::format("placement must be navmesh, exact, ground or safe (got '{}')", p));
+				}
+			}
+			bool seenWho = false, seenPrompt = false;
+			for (std::size_t i = positional; i < rest.size(); ++i) {
+				if (rest[i].empty()) {
+					continue;  // a stray or trailing '|'
+				}
+				const auto named = SplitNamed(rest[i]);
+				if (!named) {
+					return fail(std::format("'{}' comes after a named field: named fields (who:<value>, prompt:<text>) must be last", rest[i]));
+				}
+				const auto key = Lower(named->first);
+				const auto value = named->second;
+				if (key == "who") {
+					if (std::exchange(seenWho, true)) {
+						return fail("who is given twice");
+					}
+					if (EqualsNoCase(value, "all")) {
+						rule.who = Rules::Who::kAll;
+					} else if (EqualsNoCase(value, "player")) {
+						rule.who = Rules::Who::kPlayer;
+					} else if (EqualsNoCase(value, "npcs")) {
+						rule.who = Rules::Who::kNpcs;
+					} else {
+						return fail(std::format("who must be all, player or npcs (got '{}')", value));
+					}
+				} else if (key == "prompt") {
+					if (std::exchange(seenPrompt, true)) {
+						return fail("prompt is given twice");
+					}
+					if (!value.empty()) {
+						rule.prompt = std::string(value);
+					}
+				} else {
+					return fail(std::format("unknown named field '{}:' (known: who, prompt)", named->first));
 				}
 			}
 			entry.rule = std::move(rule);
@@ -382,8 +439,29 @@ namespace PatchFile
 
 	std::string FormatEntry(const EntryFields& a_entry)
 	{
-		return std::format("Door = {}|{}|{}|{}|{}|{}|{}|{}", a_entry.door, Fixed2(a_entry.x), Fixed2(a_entry.y), Fixed2(a_entry.z), a_entry.cell,
+		auto text = std::format("Door = {}|{}|{}|{}|{}|{}|{}|{}", a_entry.door, Fixed2(a_entry.x), Fixed2(a_entry.y), Fixed2(a_entry.z), a_entry.cell,
 			Fixed2(a_entry.angle), Fixed2(a_entry.tilt), a_entry.placement);
+		if (!a_entry.who.empty() && !EqualsNoCase(a_entry.who, "all")) {
+			text += "|who:" + Lower(a_entry.who);
+		}
+		if (!a_entry.prompt.empty()) {
+			text += "|prompt:" + a_entry.prompt;
+		}
+		return text;
+	}
+
+	std::string PromptError(std::string_view a_text)
+	{
+		if (a_text.find('|') != std::string_view::npos) {
+			return "can't contain '|'";
+		}
+		if (std::ranges::any_of(a_text, [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7F; })) {
+			return "can't contain control characters";
+		}
+		if (a_text.size() > kMaxPromptLength) {
+			return std::format("is too long ({} characters, at most {})", a_text.size(), kMaxPromptLength);
+		}
+		return {};
 	}
 
 	Appended Append(std::string_view a_old, std::string_view a_note, std::string_view a_entryLine)

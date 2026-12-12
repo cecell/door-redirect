@@ -83,6 +83,8 @@ namespace Session
 		std::string             patch;  // name without _DOOR.ini; empty = none chosen
 		std::optional<DoorReg>  door;
 		std::optional<DestReg>  dest;
+		Rules::Who              who{ Rules::Who::kAll };  // 0.7 `dr set-who`: who the entry being built applies to (written by write-patch, then back to all)
+		std::optional<std::string> prompt;               // 0.7b `dr set-prompt`: the prompt text of the entry being built (none = automatic); written by write-patch, then reset
 		std::optional<Spot>     doorSpot;
 		Capture                 capture{ Capture::kNone };  // armed: the next load door the player uses is taken (see CaptureDoor)
 		bool                    patchFileExisted{ false };  // the chosen file existed when chosen (or after a write)
@@ -140,8 +142,12 @@ namespace Session
 	// `dr conflicts` output.
 	std::string ConflictText(const std::string& a_token, const std::vector<Game::FileCount>& a_files);
 
-	// After a save has loaded (kPostLoadGame): an open patch is reported once the game is running again.
+	// After a save has loaded (kPostLoadGame): an open patch is reported once the game is running again, and the startup check
+	// notice (SetStartupNotice) is shown once.
 	void OnPostLoad();
+
+	// The patch-check notification found at kDataLoaded: shown (once) after the first save loads.
+	void SetStartupNotice(std::string a_text);
 	// At kDataLoaded: listens for the loading menu closing.
 	void Install();
 }

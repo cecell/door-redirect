@@ -1,6 +1,7 @@
 #include "Hooks.h"
 
 #include "Game.h"
+#include "GameSupport.h"
 #include "Placement.h"
 #include "PlannerGuard.h"
 #include "Session.h"
@@ -735,6 +736,366 @@ namespace Hooks
 			}
 		}
 
+		// ---------------------------------------------------------------------------------------------
+		// 0.7b: the door prompt and the map's door tooltip (docs/research/door-prompt-and-coarse-search.md section 1).
+		//
+		// Four functions build the "destination name" of a door the same way: 17923 (the HUD prompt, TESObjectDOOR::GetActivateText),
+		// 17933 (the automatic-door prompt) and 53072 / 53086 (the map marker constructors). Each does, in this order:
+		//   tp = 20216(door)                          DoorTeleportData*
+		//   name = copy of 11731(&door->extraList)    the door's own ExtraTeleportName text, a BSFixedString*
+		//   if name is empty: name = copy of 12975(tp)    the linked door's cell / place name, a BSFixedString*
+		// All three results are copied at once by the caller. So: the 20216 site notes the door, the 11731 site returns the empty
+		// name for a redirected door (so the code reaches 12975 whatever the door's own text), the 12975 site returns the rule's
+		// name. Every other caller of the three functions is untouched (each site has its own thunk).
+		namespace Prompt
+		{
+			constexpr std::uint64_t kGetTeleportData = 20216;
+			constexpr std::uint64_t kTeleportName = 11731;
+			constexpr std::uint64_t kDestinationName = 12975;
+
+			struct Site
+			{
+				std::uint64_t  id;
+				std::uintptr_t offset;
+			};
+			// The same offsets on 1.6.1170 and 1.7.104 (all four functions are identical there).
+			constexpr std::array<Site, 4> kDoorSites{ { { 17923, 0x3C }, { 17933, 0x17B }, { 53072, 0xAB }, { 53086, 0x102 } } };
+			constexpr std::array<Site, 4> kNameSites{ { { 17923, 0xBA }, { 17933, 0x19C }, { 53072, 0xBC }, { 53086, 0x113 } } };
+			constexpr std::array<Site, 4> kDestSites{ { { 17923, 0xDE }, { 17933, 0x1BF }, { 53072, 0xDD }, { 53086, 0x132 } } };
+
+			// The door the current name code is working on (set by the 20216 site, used by the 11731 and 12975 sites right after it
+			// in the same function, on the same thread: the main thread). Plain data, so nothing runs at thread exit.
+			struct Noted
+			{
+				RE::TESObjectREFR*        door;
+				RE::DoorTeleportData*     tp;
+				bool                      decided;
+				const RE::BSFixedString*  name;  // null = the game's own name
+			};
+			thread_local Noted t_noted{};
+
+			const RE::BSFixedString* NameOf(const RE::ExtraDataList* a_extra, const RE::DoorTeleportData* a_tp)
+			{
+				if (!t_noted.door || !t_noted.tp) {
+					return nullptr;
+				}
+				// The site's argument has to be the one the 20216 call returned / the extra list of the noted door, else it isn't ours.
+				if ((a_extra && a_extra != &t_noted.door->extraList) || (a_tp && a_tp != t_noted.tp)) {
+					return nullptr;
+				}
+				if (!t_noted.decided) {
+					t_noted.decided = true;
+					t_noted.name = Game::PromptNameFor(t_noted.door);
+				}
+				return t_noted.name;
+			}
+
+			template <int N>
+			struct NoteDoor
+			{
+				static RE::DoorTeleportData* thunk(RE::TESObjectREFR* a_door)
+				{
+					auto* tp = func(a_door);
+					t_noted = { a_door, tp, false, nullptr };
+					return tp;
+				}
+				static inline REL::Relocation<decltype(thunk)> func;
+			};
+
+			template <int N>
+			struct OwnName
+			{
+				static const RE::BSFixedString* thunk(RE::ExtraDataList* a_list)
+				{
+					if (NameOf(a_list, nullptr)) {
+						return Game::PromptEmpty();  // the door's own text must not win over ours: 12975 runs next
+					}
+					return func(a_list);
+				}
+				static inline REL::Relocation<decltype(thunk)> func;
+			};
+
+			template <int N>
+			struct DestinationName
+			{
+				static const RE::BSFixedString* thunk(RE::DoorTeleportData* a_tp)
+				{
+					const auto* name = NameOf(nullptr, a_tp);
+					t_noted = {};  // this function's use of the door is over
+					return name ? name : func(a_tp);
+				}
+				static inline REL::Relocation<decltype(thunk)> func;
+			};
+
+			template <std::size_t I>
+			void WriteSite()
+			{
+				if constexpr (I < 4) {
+					WriteCall<NoteDoor<static_cast<int>(I)>>(Address(kDoorSites[I].id) + kDoorSites[I].offset);
+				} else if constexpr (I < 8) {
+					WriteCall<OwnName<static_cast<int>(I)>>(Address(kNameSites[I - 4].id) + kNameSites[I - 4].offset);
+				} else {
+					WriteCall<DestinationName<static_cast<int>(I)>>(Address(kDestSites[I - 8].id) + kDestSites[I - 8].offset);
+				}
+			}
+
+			template <std::size_t... I>
+			void WriteAll(std::index_sequence<I...>)
+			{
+				(WriteSite<I>(), ...);
+			}
+
+			// "installed", or why not. All twelve sites and the exterior-name function are checked first; any failure installs none.
+			std::string Install()
+			{
+				if (!Game::PromptHookWanted()) {
+					return "off (bPromptHook=0)";
+				}
+				bool ok = Game::BindExteriorNameFunction();
+				const auto check = [&](const std::array<Site, 4>& a_sites, std::uint64_t a_target, std::string_view a_what) {
+					for (const auto& site : a_sites) {
+						ok = CheckCall(Address(site.id) + site.offset, Address(a_target), std::format("prompt: {} ({}+0x{:X})", a_what, site.id, site.offset)) && ok;
+					}
+				};
+				check(kDoorSites, kGetTeleportData, "door's teleport data");
+				check(kNameSites, kTeleportName, "door's own name");
+				check(kDestSites, kDestinationName, "destination name");
+				if (!ok) {
+					return "NOT installed (a call site or the exterior name function doesn't match 1.6.1170 / 1.7.104)";
+				}
+				WriteAll(std::make_index_sequence<12>{});
+				return "installed (12 call sites: HUD prompt, automatic-door prompt, map tooltip x2)";
+			}
+		}
+
+		// ---------------------------------------------------------------------------------------------
+		// 0.7b: the coarse door search (docs/research/door-prompt-and-coarse-search.md section 2).
+		//
+		// TeleportDoorSearch::GetNeighbors (30933) and the two TeleportPath builders (30658, 30659) ask a door where it leads with
+		//   mov rcx,<door>; call 20216; mov rcx,rax; call 12976 / 12974 / 12972
+		// (12976 = the destination's worldspace, null for an interior; 12974 = its cell; 12972 = &position). The 20216 call sites
+		// note (door, teleport data) in a thread_local; the helper call that follows them answers from the rule instead when the
+		// argument is that teleport data. GetNeighbors' filter sites (the hash key) and node-fill sites (what the node stores)
+		// must agree, so all 20 of its sites install together or not at all; 30658 and 30659 are one group each.
+		namespace Search
+		{
+			constexpr std::uint64_t kGetTeleportData = 20216;
+			constexpr std::uint64_t kDestWorld = 12976;
+			constexpr std::uint64_t kDestCell = 12974;
+			constexpr std::uint64_t kDestPosition = 12972;
+
+			enum class Kind { kDoor, kWorld, kCell, kPosition };
+
+			struct Site
+			{
+				std::uint64_t  function;  // ID of the function the site is in
+				std::uintptr_t offset;    // 1.7.104 offset; GameSupport::SearchOffset gives the 1.6.1170 one
+				Kind           kind;
+			};
+			// Verified as E8 calls to the right function on both versions (see the research report, section 2.1).
+			constexpr std::array<Site, 24> kSites{ {
+				// 30933 filter group (same offsets on both versions)
+				{ 30933, 0xBB, Kind::kDoor }, { 30933, 0xC3, Kind::kWorld }, { 30933, 0xD0, Kind::kDoor }, { 30933, 0xD8, Kind::kWorld },
+				{ 30933, 0xDF, Kind::kDoor }, { 30933, 0xE7, Kind::kCell }, { 30933, 0x102, Kind::kDoor }, { 30933, 0x10A, Kind::kWorld },
+				{ 30933, 0x117, Kind::kDoor }, { 30933, 0x11F, Kind::kWorld }, { 30933, 0x12C, Kind::kDoor }, { 30933, 0x134, Kind::kWorld },
+				// 30933 node-fill group (1.6.1170: 7 bytes lower)
+				{ 30933, 0x36B, Kind::kDoor }, { 30933, 0x373, Kind::kWorld }, { 30933, 0x388, Kind::kDoor }, { 30933, 0x390, Kind::kWorld },
+				{ 30933, 0x3A3, Kind::kDoor }, { 30933, 0x3AB, Kind::kCell }, { 30933, 0x3C2, Kind::kDoor }, { 30933, 0x3CA, Kind::kPosition },
+				// the TeleportPath builders (same on both)
+				{ 30658, 0x19A, Kind::kDoor }, { 30658, 0x1A2, Kind::kPosition }, { 30659, 0x31B, Kind::kDoor }, { 30659, 0x323, Kind::kPosition },
+			} };
+
+			constexpr std::uint64_t Target(Kind a_kind)
+			{
+				switch (a_kind) {
+				case Kind::kDoor: return kGetTeleportData;
+				case Kind::kWorld: return kDestWorld;
+				case Kind::kCell: return kDestCell;
+				default: return kDestPosition;
+				}
+			}
+
+			// The door and teleport data the last 20216 site returned (consumed by the helper that follows it).
+			struct Pairing
+			{
+				RE::TESObjectREFR*    door;
+				RE::DoorTeleportData* tp;
+			};
+			thread_local Pairing t_pair{};
+
+			// What the helpers answer for that door. Plain data: the position's address is handed to the engine, which reads it
+			// at once (copied by value into the node / the TeleportPath entry); it stays valid until this thread's next decision.
+			struct Answer
+			{
+				RE::TESWorldSpace* world;
+				RE::TESObjectCELL* interior;
+				RE::NiPoint3       position;
+			};
+			thread_local Answer t_answer{};
+
+			PlannerGuard::Throttle g_traceThrottle;  // trace lines: once per door per 10 s
+			PlannerGuard::Throttle g_onceThrottle;   // warnings: once per door
+
+			// The rule's answer for the teleport data a helper site was just given, or null = the game's own.
+			const Answer* Take(RE::DoorTeleportData* a_tp)
+			{
+				const Pairing pair = std::exchange(t_pair, {});  // used up: every helper site has its own 20216 call right before it
+				if (!pair.door || !a_tp || pair.tp != a_tp) {
+					return nullptr;
+				}
+				const auto decision = Game::RedirectForSearch(pair.door);
+				if (!decision) {
+					return nullptr;
+				}
+				const auto  doorId = pair.door->GetFormID();
+				const auto  now = std::chrono::steady_clock::now();
+				const auto& pos = decision->position;
+				if (!PlannerGuard::PositionOk(pos.x, pos.y, pos.z) || (!decision->interior && !decision->world)) {
+					if (g_onceThrottle.Allow(doorId, now, PlannerGuard::Throttle::Clock::duration::max())) {
+						SKSE::log::warn("coarse search: door {:08X}: {}: destination ({}, {}, {}) is not a usable position; travel estimates keep the vanilla destination", doorId,
+							decision->rule->Label(), pos.x, pos.y, pos.z);
+					}
+					return nullptr;
+				}
+				t_answer = { decision->interior ? nullptr : decision->world, decision->interior, pos };
+				if (Game::Trace() && g_traceThrottle.Allow(doorId, now, std::chrono::seconds(10))) {
+					SKSE::log::info("coarse search: door {:08X}: destination is {} ({:.1f}, {:.1f}, {:.1f}) ({})", doorId,
+						decision->interior ? Game::Name(decision->interior) : Game::Name(decision->world), pos.x, pos.y, pos.z, decision->rule->Label());
+				}
+				return &t_answer;
+			}
+
+			template <int N>
+			struct TeleportData
+			{
+				static RE::DoorTeleportData* thunk(RE::TESObjectREFR* a_door)
+				{
+					auto* tp = func(a_door);
+					t_pair = { a_door, tp };
+					return tp;
+				}
+				static inline REL::Relocation<decltype(thunk)> func;
+			};
+
+			template <int N>
+			struct DestWorld
+			{
+				static RE::TESWorldSpace* thunk(RE::DoorTeleportData* a_tp)
+				{
+					const auto* answer = Take(a_tp);
+					return answer ? answer->world : func(a_tp);
+				}
+				static inline REL::Relocation<decltype(thunk)> func;
+			};
+
+			template <int N>
+			struct DestCell
+			{
+				static RE::TESObjectCELL* thunk(RE::DoorTeleportData* a_tp)
+				{
+					const auto* answer = Take(a_tp);
+					if (!answer) {
+						return func(a_tp);
+					}
+					// Only read for an interior destination (the code asks 12976 first and 12974 only when that is null).
+					return answer->interior ? answer->interior : Game::ExteriorCell(answer->world, answer->position);
+				}
+				static inline REL::Relocation<decltype(thunk)> func;
+			};
+
+			template <int N>
+			struct DestPosition
+			{
+				static RE::NiPoint3* thunk(RE::DoorTeleportData* a_tp)
+				{
+					const auto* answer = Take(a_tp);
+					return answer ? &t_answer.position : func(a_tp);
+				}
+				static inline REL::Relocation<decltype(thunk)> func;
+			};
+
+			template <std::size_t I>
+			void WriteSite(std::uintptr_t a_address)
+			{
+				constexpr auto kind = kSites[I].kind;
+				constexpr int  n = static_cast<int>(I);
+				if constexpr (kind == Kind::kDoor) {
+					WriteCall<TeleportData<n>>(a_address);
+				} else if constexpr (kind == Kind::kWorld) {
+					WriteCall<DestWorld<n>>(a_address);
+				} else if constexpr (kind == Kind::kCell) {
+					WriteCall<DestCell<n>>(a_address);
+				} else {
+					WriteCall<DestPosition<n>>(a_address);
+				}
+			}
+
+			template <std::size_t... I>
+			void WriteAll(const std::array<std::uintptr_t, kSites.size()>& a_addresses, const std::array<bool, kSites.size()>& a_write, std::index_sequence<I...>)
+			{
+				((a_write[I] ? WriteSite<I>(a_addresses[I]) : void()), ...);
+			}
+
+			std::string Install()
+			{
+				if (!Game::CoarseSearchHookWanted()) {
+					return "off (bCoarseSearchHook=0)";
+				}
+				const auto running = REL::Module::get().version();
+				const GameSupport::Version version{ running.major(), running.minor(), running.patch(), running.build() };
+
+				// Only GetNeighbors (30933) differs between the two versions; 30658 and 30659 have the same offsets on both.
+				std::array<std::uintptr_t, kSites.size()> addresses{};
+				for (std::size_t i = 0; i < kSites.size(); ++i) {
+					const auto offset = GameSupport::SearchOffset(version, kSites[i].function == 30933 ? kSites[i].offset : 0);
+					if (!offset) {
+						return "NOT installed (unsupported game version)";
+					}
+					addresses[i] = Address(kSites[i].function) + (kSites[i].function == 30933 ? *offset : kSites[i].offset);
+				}
+
+				// A group is one function (30933: the filter and node-fill sites together). All its sites, or none.
+				constexpr std::array<std::uint64_t, 3> kFunctions{ 30933, 30658, 30659 };
+				std::array<bool, kSites.size()>        write{};
+				std::string                            result;
+				std::size_t                            sites = 0;
+				for (const auto function : kFunctions) {
+					bool ok = true;
+					if (function == 30933) {
+						// 48 8B C4 4C 89 40 18 55 53 56 57 41 54 41 55 41: the same on both versions.
+						ok = Planner::PrologueMatches(30933, { 0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x40, 0x18, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41 }, "coarse search: GetNeighbors");
+					}
+					std::size_t count = 0;
+					for (std::size_t i = 0; i < kSites.size(); ++i) {
+						if (kSites[i].function != function) {
+							continue;
+						}
+						++count;
+						ok = CheckCall(addresses[i], Address(Target(kSites[i].kind)),
+								 std::format("coarse search: ({}+0x{:X})", function, addresses[i] - Address(function))) &&
+						     ok;
+					}
+					if (ok) {
+						for (std::size_t i = 0; i < kSites.size(); ++i) {
+							write[i] = write[i] || kSites[i].function == function;
+						}
+						sites += count;
+					} else {
+						SKSE::log::error("coarse search: a site of function {} doesn't match; none of its {} sites is hooked", function, count);
+						result += std::format("{}function {} NOT hooked", result.empty() ? "" : "; ", function);
+					}
+				}
+				WriteAll(addresses, write, std::make_index_sequence<kSites.size()>{});
+				if (sites == 0) {
+					return "NOT installed (" + result + ")";
+				}
+				return std::format("installed ({} of {} call sites{})", sites, kSites.size(), result.empty() ? "" : "; " + result);
+			}
+		}
+
+		std::string g_promptStatus = "not installed";  // what Prompt::Install said, for `dr door-info`
+		std::string g_searchStatus = "not installed";
+
 		bool InstallPlayer()
 		{
 			const auto queueSite = Address(kDoPlayerTeleport) + 0x1B1;
@@ -783,6 +1144,16 @@ namespace Hooks
 		}
 	}
 
+	bool PromptHookInstalled()
+	{
+		return g_promptStatus.starts_with("installed");
+	}
+
+	bool CoarseSearchHookInstalled()
+	{
+		return g_searchStatus.starts_with("installed");
+	}
+
 	LocationInfo ResolveLocation(const RE::NiPoint3& a_position, RE::TESObjectCELL* a_interior, RE::TESWorldSpace* a_world)
 	{
 		LocationInfo info;
@@ -810,7 +1181,7 @@ namespace Hooks
 
 	void Install()
 	{
-		SKSE::AllocTrampoline(14 * 26);  // 8 call sites + 13 ghost-door sites here + the console hook (Console::InstallHook), which never allocates its own
+		SKSE::AllocTrampoline(14 * 80);  // 8 call sites + 13 ghost-door sites + 12 prompt sites + 24 coarse-search sites here + the console hook (Console::InstallHook), which never allocates its own
 		if (!REL::Module::IsAE()) {
 			SKSE::log::error("DoorRedirect supports Skyrim AE 1.6.1170 and 1.7.104 only; doors stay vanilla");
 			return;
@@ -823,6 +1194,10 @@ namespace Hooks
 		// followers when the player is sent to or released from jail, never for a door use); on a door use the followers are
 		// placed by the snap (37438) we already replace. See PATHING_SPEC.md section 3 and the README.
 		SKSE::log::info("Hooks: NPC route planner {}", Planner::Install());
+		g_promptStatus = Prompt::Install();
+		SKSE::log::info("Hooks: door prompt and map tooltip {}", g_promptStatus);
+		g_searchStatus = Search::Install();
+		SKSE::log::info("Hooks: coarse door search {}", g_searchStatus);
 		if (Game::TraceWantedAtLoad()) {
 			SKSE::log::info("Hooks: ghost-door logging (bTrace): {}", Ghost::Install());
 		}

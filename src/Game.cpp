@@ -14,7 +14,8 @@ namespace Game
 		struct Settings
 		{
 			bool trace{ false };
-			bool editing{ false };  // bEnableEditing
+			bool iniEditing{ false };     // bEnableEditing as read from the INI (game start, `dr reload`)
+			bool forcedEditing{ false };  // `dr enable-editing`: on until the game ends or `dr disable-editing`
 		};
 		Settings g_settings;
 
@@ -97,12 +98,22 @@ namespace Game
 			std::vector<std::string>                        errors;  // entries that did not parse (each names file and line)
 		};
 
+		// What became of one entry (0.7): used, not used (reason), or beaten by an earlier entry for the same door.
+		struct EntryStatus
+		{
+			std::shared_ptr<const Rules::Rule> rule;
+			Checks::State                      state{ Checks::State::kActive };
+			std::string                        reason;
+			RE::FormID                         doorId{ 0 };
+		};
+
 		// Immutable once built; hooks (AI threads) take a shared_ptr to it under the lock and read it freely.
 		struct RuleSet
 		{
 			std::unordered_map<RE::FormID, Active> byDoor;
 			std::vector<ParsedFile>                files;  // JSON files first, then patch files, in precedence order
 			std::vector<std::shared_ptr<Pending>>  pendings;  // entries still waiting for their exterior destination cell
+			std::vector<EntryStatus>               statuses;  // what became of every entry whose condition held, in file order (0.7, `dr check`)
 		};
 		std::mutex                     g_setLock;
 		std::shared_ptr<const RuleSet> g_set;
@@ -135,7 +146,7 @@ namespace Game
 		{
 			const auto path = (PluginsDir() / "DoorRedirect.ini").string();
 			g_settings.trace = GetPrivateProfileIntA("General", "bTrace", 0, path.c_str()) != 0;
-			g_settings.editing = GetPrivateProfileIntA("General", "bEnableEditing", 0, path.c_str()) != 0;
+			g_settings.iniEditing = GetPrivateProfileIntA("General", "bEnableEditing", 0, path.c_str()) != 0;
 		}
 
 		const RE::TESFile* LoadedPlugin(std::string_view a_name)
@@ -508,7 +519,17 @@ namespace Game
 
 	bool EditingEnabled()
 	{
-		return g_settings.editing;
+		return g_settings.iniEditing || g_settings.forcedEditing;
+	}
+
+	bool EditingFromIni()
+	{
+		return g_settings.iniEditing;
+	}
+
+	void ForceEditing(bool a_on)
+	{
+		g_settings.forcedEditing = a_on;
 	}
 
 	void RefreshSettings()
@@ -758,14 +779,17 @@ namespace Game
 					}
 					if (!reason.empty()) {
 						SKSE::log::warn("{}: {}; entry off", label, reason);
+						set->statuses.push_back({ rule, Checks::State::kInvalid, reason, doorId });
 						++summary.skipped;
 						continue;
 					}
 					if (const auto it = set->byDoor.find(doorId); it != set->byDoor.end()) {
 						SKSE::log::info("{}: door {:08X} already uses {} (the first valid entry wins); entry unused", label, doorId, it->second.rule->Label());
+						set->statuses.push_back({ rule, Checks::State::kShadowed, {}, doorId });
 						++summary.skipped;
 						continue;
 					}
+					set->statuses.push_back({ rule, Checks::State::kActive, {}, doorId });
 					std::string destName;
 					if (entry.pending) {
 						SKSE::log::info("{}: destination cell {} not loaded yet (exterior cells exist only once their area has loaded); the entry waits for it", label,
@@ -919,6 +943,7 @@ namespace Game
 		info.position = active.rule->position;
 		info.placement = std::string(Rules::Name(active.rule->placement));
 		info.who = std::string(Rules::Name(active.rule->who));
+		info.prompt = active.rule->prompt;
 		return info;
 	}
 
@@ -1007,6 +1032,134 @@ namespace Game
 		return GetPrivateProfileIntA("General", "bTrace", 0, path.c_str()) != 0;
 	}
 
+	bool PromptHookWanted()
+	{
+		const auto path = (PluginsDir() / "DoorRedirect.ini").string();
+		return GetPrivateProfileIntA("General", "bPromptHook", 1, path.c_str()) != 0;
+	}
+
+	bool CoarseSearchHookWanted()
+	{
+		const auto path = (PluginsDir() / "DoorRedirect.ini").string();
+		return GetPrivateProfileIntA("General", "bCoarseSearchHook", 1, path.c_str()) != 0;
+	}
+
+	// ---- 0.7b: the door prompt's text.
+	namespace
+	{
+		// The names handed to the engine. The engine's name functions return a pointer to a BSFixedString that the caller copies
+		// at once, so the pointee only has to outlive that copy; but a door can be redirected, reloaded, un-redirected, all while
+		// a prompt is up, so no name points into a rule or a snapshot. Every name is interned here instead: one BSFixedString per
+		// distinct text, kept for the life of the process (the table is leaked on purpose, so no destructor runs at exit, after
+		// the engine's string pool is gone). std::unordered_map nodes never move, so a returned pointer stays valid however many
+		// names are added later. At most one entry per rule (its prompt or its destination's name).
+		struct NameTable
+		{
+			std::mutex                                    lock;
+			std::unordered_map<std::string, RE::BSFixedString> names;
+			RE::BSFixedString                             empty;
+			bool                                          emptyMade{ false };
+		};
+
+		NameTable& Names()
+		{
+			static NameTable* table = new NameTable;
+			return *table;
+		}
+
+		const RE::BSFixedString* Intern(std::string_view a_text)
+		{
+			auto&                  table = Names();
+			const std::scoped_lock lock{ table.lock };
+			if (a_text.empty()) {
+				if (!std::exchange(table.emptyMade, true)) {
+					table.empty = "";  // the pool's own empty string, as the engine's empty name is
+				}
+				return &table.empty;
+			}
+			const auto [it, inserted] = table.names.try_emplace(std::string(a_text));
+			if (inserted) {
+				it->second = it->first.c_str();
+			}
+			return &it->second;
+		}
+
+		// ID 20502 (TESWorldSpace + position -> the name of the place there: location, else the cell's name, else the world's;
+		// the function the game's own door name reaches through 19643 for an exterior), verified at install.
+		constexpr std::uint64_t kExteriorName = 20502;
+		bool                    g_exteriorNameOk = false;
+		using ExteriorNameFn = const RE::BSFixedString*(RE::TESWorldSpace*, const RE::NiPoint3*);
+
+		std::optional<std::string> AutomaticName(RE::TESObjectCELL* a_interior, RE::TESWorldSpace* a_world, const RE::NiPoint3& a_position)
+		{
+			if (a_interior) {
+				return std::string(a_interior->fullName.c_str());  // what 19643 returns for an interior: the cell's own full name
+			}
+			if (!a_world || !g_exteriorNameOk || !PlannerGuard::PositionOk(a_position.x, a_position.y, a_position.z)) {
+				return std::nullopt;
+			}
+			static REL::Relocation<ExteriorNameFn> name{ REL::ID(kExteriorName) };
+			const auto*                                  result = name(a_world, &a_position);
+			return std::string(result ? result->c_str() : "");
+		}
+	}
+
+	bool BindExteriorNameFunction()
+	{
+		static std::optional<bool> bound;
+		if (!bound) {
+			// 40 56 57 41 55 41 56 41 57 48 83 EC 40: the same bytes on 1.6.1170 and 1.7.104.
+			constexpr std::array<std::uint8_t, 13> expected{ 0x40, 0x56, 0x57, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40 };
+			const auto* code = reinterpret_cast<const std::uint8_t*>(REL::ID(kExteriorName).address());
+			bound = std::memcmp(code, expected.data(), expected.size()) == 0;
+			if (!*bound) {
+				SKSE::log::error("prompt: the exterior name function (ID {}) doesn't match 1.6.1170 / 1.7.104", kExteriorName);
+			}
+			g_exteriorNameOk = *bound;
+		}
+		return *bound;
+	}
+
+	std::optional<PromptName> PromptFor(RE::TESObjectREFR* a_door)
+	{
+		const auto set = Current();
+		if (!a_door || !set || set->byDoor.empty()) {
+			return std::nullopt;
+		}
+		const auto it = set->byDoor.find(a_door->GetFormID());
+		if (it == set->byDoor.end()) {
+			return std::nullopt;
+		}
+		const auto& active = it->second;
+		const auto& rule = *active.rule;
+		auto*       interior = DestInterior(active);
+		auto*       world = DestWorld(active);
+		// The prompt is the player's view: a rule for NPCs only leaves it alone; so does an entry that waits for its cell (it keeps
+		// the vanilla destination, so it keeps the vanilla name), and a door the rule's state checks refuse.
+		if (!WhoAllows(rule, true) || (!interior && !world) || !StateRefusal(rule, a_door).empty()) {
+			return std::nullopt;
+		}
+		if (rule.prompt && !rule.prompt->empty()) {
+			return PromptName{ *rule.prompt, true };
+		}
+		const RE::NiPoint3 position{ rule.position[0], rule.position[1], rule.position[2] };
+		if (auto name = AutomaticName(interior, interior ? nullptr : world, position)) {
+			return PromptName{ std::move(*name), false };
+		}
+		return std::nullopt;
+	}
+
+	const RE::BSFixedString* PromptNameFor(RE::TESObjectREFR* a_door)
+	{
+		const auto name = PromptFor(a_door);
+		return name ? Intern(name->text) : nullptr;
+	}
+
+	const RE::BSFixedString* PromptEmpty()
+	{
+		return Intern({});
+	}
+
 	bool HasRule(RE::FormID a_door)
 	{
 		const auto set = Current();
@@ -1057,6 +1210,25 @@ namespace Game
 		return a_cell ? static_cast<int>(a_cell->cellState.underlying()) : -1;
 	}
 
+	namespace
+	{
+		// What the NPC side of a rule says about a door: destination and position only (the caller has checked `who` and that the
+		// destination exists). nullopt when the door's state refuses the rule.
+		std::optional<Decision> NpcViewDecision(const Active& a_active, RE::TESObjectREFR* a_door)
+		{
+			const auto& rule = *a_active.rule;
+			if (!StateRefusal(rule, a_door).empty()) {
+				return std::nullopt;
+			}
+			Decision decision;
+			decision.rule = a_active.rule;
+			decision.interior = DestInterior(a_active);
+			decision.world = DestWorld(a_active);
+			decision.position = { rule.position[0], rule.position[1], rule.position[2] };
+			return decision;
+		}
+	}
+
 	// Runs on the AI/job threads, once per door edge the planner expands: only the immutable snapshot is read, and the
 	// door reference is looked up only for a door that has a rule at all.
 	std::optional<Decision> RedirectForPlanner(RE::FormID a_doorId, RE::RefHandle a_handle)
@@ -1070,28 +1242,31 @@ namespace Game
 			return std::nullopt;
 		}
 		const auto& active = it->second;
-		const auto& rule = *active.rule;
-		if (!WhoAllows(rule, false)) {  // no actor here: a rule for the player alone doesn't change NPC routes
+		if (!WhoAllows(*active.rule, false)) {  // no actor here: a rule for the player alone doesn't change NPC routes
 			return std::nullopt;
 		}
-		const auto interior = DestInterior(active);
-		const auto world = DestWorld(active);
-		if (!interior && !world) {
+		if (!DestInterior(active) && !DestWorld(active)) {
 			return std::nullopt;  // still waiting for its exterior destination cell: the vanilla route stays
 		}
 		RE::NiPointer<RE::TESObjectREFR> door;
 		if (!a_handle || !RE::TESObjectREFR::LookupByHandle(a_handle, door) || !door || door->GetFormID() != a_doorId) {
 			return std::nullopt;
 		}
-		if (!StateRefusal(rule, door.get()).empty()) {
+		return NpcViewDecision(active, door.get());
+	}
+
+	// Runs on the AI/job threads, once per door the coarse search reads: the immutable snapshot only.
+	std::optional<Decision> RedirectForSearch(RE::TESObjectREFR* a_door)
+	{
+		const auto set = Current();
+		if (!a_door || !set || set->byDoor.empty()) {
 			return std::nullopt;
 		}
-		Decision decision;
-		decision.rule = active.rule;
-		decision.interior = interior;
-		decision.world = world;
-		decision.position = { rule.position[0], rule.position[1], rule.position[2] };
-		return decision;
+		const auto it = set->byDoor.find(a_door->GetFormID());
+		if (it == set->byDoor.end() || !WhoAllows(*it->second.rule, false) || (!DestInterior(it->second) && !DestWorld(it->second))) {
+			return std::nullopt;
+		}
+		return NpcViewDecision(it->second, a_door);
 	}
 }
 
@@ -1228,5 +1403,262 @@ namespace Game
 		if (auto* events = RE::ScriptEventSourceHolder::GetSingleton()) {
 			events->AddEventSink<RE::TESCellFullyLoadedEvent>(&sink);
 		}
+	}
+}
+
+// ---- 0.7: patch checks (the analysis is Checks.cpp; this feeds it from the game)
+namespace Game
+{
+	namespace
+	{
+		std::mutex                             g_doorMapLock;
+		std::shared_ptr<const Checks::DoorMap> g_doorMap;
+
+		std::shared_ptr<const Checks::DoorMap> CurrentDoorMap()
+		{
+			const std::scoped_lock lock{ g_doorMapLock };
+			return g_doorMap;
+		}
+
+		// Editor ID, else token, else the form ID.
+		std::string Label(const RE::TESForm* a_form)
+		{
+			if (!a_form) {
+				return "(unknown)";
+			}
+			if (auto edid = EditorId(a_form); !edid.empty()) {
+				return edid;
+			}
+			if (auto token = FormToken(a_form); !token.empty()) {
+				return token;
+			}
+			return std::format("{:08X}", a_form->GetFormID());
+		}
+
+		std::string DoorToken(RE::FormID a_id)
+		{
+			if (const auto* form = RE::TESForm::LookupByID(a_id)) {
+				if (auto token = FormToken(form); !token.empty()) {
+					return token;
+				}
+			}
+			return std::format("{:08X}", a_id);
+		}
+
+		bool IsLoadDoor(RE::TESObjectREFR* a_ref)
+		{
+			const auto* base = a_ref ? a_ref->GetBaseObject() : nullptr;
+			return base && base->Is(RE::FormType::Door) && a_ref->extraList.HasType(RE::ExtraDataType::kTeleport);
+		}
+
+		// The doors that stand in a cell: the known ones, else (a loaded cell) its references. nullopt = can't tell.
+		std::optional<std::size_t> DoorsIn(RE::TESObjectCELL* a_cell, const Checks::DoorMap& a_map)
+		{
+			if (const auto it = a_map.inCell.find(a_cell->GetFormID()); it != a_map.inCell.end()) {
+				return it->second;
+			}
+			if (!a_cell->IsAttached()) {
+				return std::nullopt;
+			}
+			std::size_t count = 0;
+			a_cell->ForEachReference([&](RE::TESObjectREFR* a_ref) {
+				if (IsLoadDoor(a_ref)) {
+					++count;
+				}
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
+			return count;
+		}
+
+		std::optional<Checks::Grid> GridOfCell(const RE::TESObjectCELL* a_cell)
+		{
+			if (!a_cell || a_cell->IsInteriorCell()) {
+				return std::nullopt;
+			}
+			const auto* data = a_cell->GetRuntimeData().cellData.exterior;
+			if (!data) {
+				return std::nullopt;
+			}
+			return Checks::Grid{ data->cellX, data->cellY };
+		}
+	}
+
+	void BuildDoorMap()
+	{
+		const auto started = std::chrono::steady_clock::now();
+		auto       map = std::make_shared<Checks::DoorMap>();
+
+		// The pointers first, under the form map's read lock; everything else after it is released.
+		std::vector<RE::TESObjectREFR*> refs;
+		{
+			const auto& [forms, lock] = RE::TESForm::GetAllForms();
+			const RE::BSReadLockGuard guard{ lock };
+			if (forms) {
+				for (const auto& [id, form] : *forms) {
+					if (form && form->Is(RE::FormType::Reference)) {
+						refs.push_back(static_cast<RE::TESObjectREFR*>(form));
+					}
+				}
+			}
+		}
+		for (auto* ref : refs) {
+			if (ref->IsDeleted() || !IsLoadDoor(ref)) {
+				continue;
+			}
+			const auto* extra = ref->extraList.GetByType<RE::ExtraTeleport>();
+			if (!extra || !extra->teleportData) {
+				continue;
+			}
+			++map->considered;
+			Checks::DoorRec rec;
+			rec.id = ref->GetFormID();
+			if (const auto* cell = ref->GetParentCell()) {
+				rec.cell = cell->GetFormID();
+				rec.cellInterior = cell->IsInteriorCell();
+			}
+			if (const auto partner = LinkedDoor(ref)) {
+				rec.linked = partner->GetFormID();
+				if (const auto* cell = partner->GetParentCell()) {
+					rec.dest = cell->GetFormID();
+					rec.destInterior = cell->IsInteriorCell();
+				}
+				if (const auto back = LinkedDoor(partner.get())) {
+					rec.mutual = back->GetFormID() == rec.id;
+				}
+			}
+			if (!rec.dest) {
+				++map->unresolved;
+			}
+			map->doors.emplace(rec.id, rec);
+		}
+		map->Index();
+		map->milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+		SKSE::log::info("Door map: {} load door(s) found among {} reference(s) in memory, {} without a linked door in memory (their cell isn't loaded), {:.1f} ms",
+			map->considered, refs.size(), map->unresolved, map->milliseconds);
+		const std::scoped_lock lock{ g_doorMapLock };
+		g_doorMap = std::move(map);
+	}
+
+	CheckReport CheckPatches(const std::string& a_patch)
+	{
+		CheckReport report;
+		const auto  set = Current();
+		if (!CurrentDoorMap()) {
+			BuildDoorMap();
+		}
+		const auto map = CurrentDoorMap();
+		if (!set || !map) {
+			return report;
+		}
+		report.mapDoors = map->considered;
+		report.mapUnresolved = map->unresolved;
+		const bool fileMode = !a_patch.empty();
+		if (fileMode && std::ranges::none_of(set->files, [&](const ParsedFile& f) { return f.ini && EqualsNoCase(f.patch, a_patch); })) {
+			report.found = false;
+			return report;
+		}
+		const auto fileName = a_patch + std::string(PatchFile::kSuffix);
+
+		Checks::Input input;
+		input.map = map.get();
+		input.cellName = [](std::uint32_t a_id) { return Label(RE::TESForm::LookupByID(a_id)); };
+		input.doorName = [](std::uint32_t a_id) { return DoorToken(a_id); };
+		for (const auto& [id, active] : set->byDoor) {
+			const auto* interior = DestInterior(active);
+			input.redirects[id] = { id, active.rule->who, interior ? interior->GetFormID() : 0u };
+		}
+
+		LiveForms live;
+		for (const auto& status : set->statuses) {
+			const auto& rule = *status.rule;
+			if (fileMode ? !(rule.ini && EqualsNoCase(rule.file, fileName)) : status.state == Checks::State::kShadowed) {
+				continue;
+			}
+			Checks::Entry e;
+			e.file = rule.file;
+			e.ini = rule.ini;
+			e.line = rule.index;
+			e.who = rule.who;
+			e.state = status.state;
+			e.reason = status.reason;
+			e.doorId = status.doorId;
+			e.doorToken = rule.door.IsEditorId() ? std::format("edid:{}~{}", rule.door.editorId, rule.door.plugin) : std::format("0x{:X}~{}", rule.door.localId, rule.door.plugin);
+			if (status.doorId) {
+				if (const auto* door = RE::TESForm::LookupByID(status.doorId)) {
+					if (auto token = FormToken(door); !token.empty()) {
+						e.doorToken = std::move(token);
+					}
+				}
+			}
+
+			// Where the entry leads.
+			RE::TESObjectCELL* interior = nullptr;
+			RE::TESWorldSpace* world = nullptr;
+			if (status.state == Checks::State::kActive) {
+				if (const auto it = set->byDoor.find(status.doorId); it != set->byDoor.end() && it->second.rule == status.rule) {
+					const auto& active = it->second;
+					if (IsPending(active)) {
+						e.state = Checks::State::kPending;
+						e.destCellToken = active.pending->cellText;
+					}
+					interior = DestInterior(active);
+					world = DestWorld(active);
+				}
+			} else if (status.state == Checks::State::kShadowed) {
+				if (rule.cell) {
+					auto* cell = Resolve<RE::TESObjectCELL>(*rule.cell, live);
+					if (cell && cell->IsInteriorCell()) {
+						interior = cell;
+					} else if (cell) {
+						world = cell->GetRuntimeData().worldSpace;
+					} else if (rule.cellMayBeExterior) {
+						world = Resolve<RE::TESWorldSpace>(*rule.cell, live);
+					}
+				} else if (rule.world) {
+					world = Resolve<RE::TESWorldSpace>(*rule.world, live);
+				}
+			}
+			if (interior) {
+				e.destInterior = interior->GetFormID();
+				e.destName = Label(interior);
+				e.destDoors = DoorsIn(interior, *map);
+			} else if (world) {
+				e.destName = Label(world);
+			}
+
+			// An exterior cell named as the destination: is the entry's position in that cell?
+			if (status.state != Checks::State::kInvalid && e.state != Checks::State::kPending && rule.cell && rule.cellMayBeExterior) {
+				const auto* cell = Resolve<RE::TESObjectCELL>(*rule.cell, live);
+				if (cell && !cell->IsInteriorCell()) {
+					e.namesCell = true;
+					e.cellName = Label(cell);
+					e.cellGrid = GridOfCell(cell);
+					const auto gx = ExteriorGrid::Index(rule.position[0]);
+					const auto gy = ExteriorGrid::Index(rule.position[1]);
+					if (gx && gy) {
+						e.positionGrid = Checks::Grid{ *gx, *gy };
+					}
+				}
+			}
+			input.entries.push_back(std::move(e));
+		}
+		report.result = Checks::Run(input);
+		return report;
+	}
+
+	CheckReport RunLoadChecks()
+	{
+		BuildDoorMap();
+		const auto started = std::chrono::steady_clock::now();
+		auto       report = CheckPatches({});
+		SKSE::log::info("{} ({:.1f} ms)", report.result.Summary(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+		for (const auto& line : report.result.lines) {
+			if (line.kind == Checks::Kind::kProblem) {
+				SKSE::log::warn("{}", line.text);
+			} else {
+				SKSE::log::info("{}", line.text);
+			}
+		}
+		return report;
 	}
 }

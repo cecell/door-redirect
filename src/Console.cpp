@@ -147,11 +147,17 @@ namespace Console
 			return std::format("x:{};y:{};z:{}", PatchFile::Fixed2(a_dest.x), PatchFile::Fixed2(a_dest.y), PatchFile::Fixed2(a_dest.z));
 		}
 
-		// The destination as shown after set-destination and by print-dest.
+		// The prompt of the entry being built as `status` and `print-dest` show it.
+			std::string PromptShown(const std::optional<std::string>& a_prompt)
+			{
+				return a_prompt ? std::format("\"{}\"", *a_prompt) : "automatic (the destination's name)";
+			}
+
+			// The destination as shown after set-destination and by print-dest.
 		std::string DestText(std::string_view a_first, const Session::DestReg& a_dest)
 		{
-			return std::format("{}\nPosition: {}\nHeading: x:{};y:{};z:{}\n{}", a_first, DestCoords(a_dest), PatchFile::Fixed2(a_dest.tiltDegrees),
-				PatchFile::Fixed2(a_dest.rollDegrees), PatchFile::Fixed2(a_dest.angleDegrees), DestPlace(a_dest));
+			return std::format("{}\nPosition: {}\nHeading: x:{};y:{};z:{}\n{}\nWho: {}", a_first, DestCoords(a_dest), PatchFile::Fixed2(a_dest.tiltDegrees),
+				PatchFile::Fixed2(a_dest.rollDegrees), PatchFile::Fixed2(a_dest.angleDegrees), DestPlace(a_dest), Rules::Name(Session::Get().who));
 		}
 
 		std::string DoorLabel()
@@ -462,7 +468,7 @@ namespace Console
 				Print("DR: No destination is registered. Run 'dr set-destination' to begin or 'dr help' for more options.");
 				return;
 			}
-			Print(DestText("DR: Registered destination:", *s.dest));
+			Print(DestText("DR: Registered destination:", *s.dest) + "\nPrompt: " + PromptShown(s.prompt));
 		}
 
 		void DeregDest(std::string_view)
@@ -511,6 +517,8 @@ namespace Console
 					s.door.reset();
 					s.dest.reset();
 					s.doorSpot.reset();
+					s.who = Rules::Who::kAll;
+					s.prompt.reset();
 					Print("DR: Patch creation ended");
 				} else {
 					s.confirm = Confirm::kCancel;
@@ -629,7 +637,7 @@ namespace Console
 				return;
 			}
 			const auto& d = *s.dest;
-			const auto  entry = PatchFile::FormatEntry({ s.door->token, d.world ? d.worldToken : d.cellToken, d.x, d.y, d.z, d.angleDegrees, d.tiltDegrees, d.placement });
+			const auto  entry = PatchFile::FormatEntry({ s.door->token, d.world ? d.worldToken : d.cellToken, d.x, d.y, d.z, d.angleDegrees, d.tiltDegrees, d.placement, std::string(Rules::Name(s.who)), s.prompt.value_or("") });
 			const auto  fileName = s.patch + std::string(PatchFile::kSuffix);
 			const auto  path = Game::PatchDir() / fileName;
 
@@ -652,6 +660,8 @@ namespace Console
 			SKSE::log::info("dr write-patch: {} line {}: {}", fileName, appended.entryLine, entry);
 			s.door.reset();
 			s.dest.reset();
+			s.who = Rules::Who::kAll;  // the next entry starts with who = all again
+			s.prompt.reset();          // ... and with the automatic prompt
 			s.patchFileExisted = true;
 
 			// Takes effect right away.
@@ -1075,6 +1085,10 @@ namespace Console
 			} else if (report.gone.empty()) {
 				Print(std::format("DR: Patch '{}' reloaded: {} door(s) redirected.", name, report.fileDoors));
 			}
+			// 0.7: the door map and the checks run again; problems are said right here (the full list is 'dr check' and the log).
+			if (const auto checks = Game::RunLoadChecks(); checks.result.problems > 0) {
+				Print(Checks::NoticeText(checks.result.problems));
+			}
 		}
 
 		// dr replan [all]: NPCs plan their routes again (a route is kept until the NPC plans again).
@@ -1116,6 +1130,103 @@ namespace Console
 			Print(std::format("DR: {} will plan its route again.", who));
 		}
 
+		// ---- 0.7: editing switch, who, patch checks
+
+		// dr enable-editing: editing on in memory only (the INI is not changed); dr reload keeps it.
+		void EnableEditing(std::string_view)
+		{
+			if (Game::EditingFromIni()) {
+				Print("DR: Editing is already on (bEnableEditing = 1 in DoorRedirect.ini).");
+				return;
+			}
+			Game::ForceEditing(true);
+			Print("DR: Editing is on until you quit the game (DoorRedirect.ini is not changed).");
+		}
+
+		// dr disable-editing: only when the INI itself says 0.
+		void DisableEditing(std::string_view)
+		{
+			if (Game::EditingFromIni()) {
+				Print("DR: Editing is on in DoorRedirect.ini (bEnableEditing = 1). Set it to 0 there and restart the game (or run 'dr reload') to turn it off.");
+				return;
+			}
+			Game::ForceEditing(false);
+			Print("DR: Editing is off.");
+		}
+
+		// dr set-who all|player|npcs: who the entry being built applies to.
+		void SetWho(std::string_view a_tail)
+		{
+			auto&      s = Session::Get();
+			const auto argument = Trim(a_tail);
+			if (argument.empty()) {
+				Print(std::format("DR: Who is '{}' for the entry being built. Use 'dr set-who all|player|npcs'.", Rules::Name(s.who)));
+				return;
+			}
+			if (EqualsNoCase(argument, "all")) {
+				s.who = Rules::Who::kAll;
+			} else if (EqualsNoCase(argument, "player")) {
+				s.who = Rules::Who::kPlayer;
+			} else if (EqualsNoCase(argument, "npcs")) {
+				s.who = Rules::Who::kNpcs;
+			} else {
+				Print(std::format("DR: '{}' is not valid. Use 'dr set-who all|player|npcs'.", argument));
+				return;
+			}
+			Print(std::format("DR: Who set to '{}' ({}). 'dr write-patch' saves it with the entry; 'dr status' and 'dr print-dest' show it.", Rules::Name(s.who),
+				s.who == Rules::Who::kAll ? "everyone" : (s.who == Rules::Who::kPlayer ? "only the player" : "only NPCs")));
+		}
+
+		// dr set-prompt [<text>]: the door prompt's text for the entry being built; no text = automatic (the destination's name).
+		void SetPrompt(std::string_view a_tail)
+		{
+			auto&              s = Session::Get();
+			std::string_view text = Trim(a_tail);
+			if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+				text = Trim(text.substr(1, text.size() - 2));  // a pair of quotes around the whole text is not part of it
+			}
+			if (const auto error = PatchFile::PromptError(text); !error.empty()) {
+				Print(std::format("DR: The prompt {}. Use 'dr set-prompt [<text>]'.", error));
+				return;
+			}
+			if (text.empty()) {
+				s.prompt.reset();
+			} else {
+				s.prompt = std::string(text);
+			}
+			Print(s.prompt ? std::format("DR: Prompt for this entry: \"{}\".", *s.prompt) : "DR: Prompt for this entry: automatic (the destination's name).");
+		}
+
+		constexpr std::size_t kCheckLinesShown = 40;
+
+		// dr check [<file>]: not an editing command.
+		void CheckPatches(std::string_view a_tail)
+		{
+			std::string name;
+			if (!a_tail.empty() && !ResolvePatchName(a_tail, name)) {
+				return;
+			}
+			const auto report = Game::CheckPatches(name);
+			if (!report.found) {
+				Print(std::format("DR: Patch file '{}' is not loaded. Run 'dr list-patches' to list patch files, and 'dr reload' if it is new.", name));
+				return;
+			}
+			std::string text = report.result.Summary();
+			const auto  shown = std::min(report.result.lines.size(), kCheckLinesShown);
+			for (std::size_t i = 0; i < shown; ++i) {
+				text += "\n" + report.result.lines[i].text;
+			}
+			if (report.result.lines.size() > shown) {
+				text += std::format("\nDR: ... and {} more line(s); see DoorRedirect.log.", report.result.lines.size() - shown);
+				for (std::size_t i = shown; i < report.result.lines.size(); ++i) {
+					SKSE::log::info("{}", report.result.lines[i].text);
+				}
+			}
+			text += std::format("\nDR: Door map: {} load door(s) in memory, {} of them without a linked door in memory. The checks only see doors that are in memory.",
+				report.mapDoors, report.mapUnresolved);
+			Print(text);
+		}
+
 		void Status(std::string_view)
 		{
 			const auto& s = Session::Get();
@@ -1126,6 +1237,8 @@ namespace Console
 			} else {
 				text += "\nDestination: none";
 			}
+			text += std::format("\nWho: {}", Rules::Name(s.who));
+			text += "\nPrompt: " + PromptShown(s.prompt);
 			text += std::format("\nDoor capture armed: {}", s.capture == Session::Capture::kAdd ? "add-door" : (s.capture == Session::Capture::kCheck ? "conflict check" : (s.capture == Session::Capture::kInfo ? "door-info" : "no")));
 			Print(text);
 		}
@@ -1161,7 +1274,12 @@ namespace Console
 			HelpLine{ false, "dr reload [<name> | --<n>--]         re-read all rule files and settings, or one patch file (nothing changes if a file has an error)" },
 			HelpLine{ false, "dr replan [all]                      make the selected NPC (or every loaded NPC) plan its route again. dr reload doesn't\n"
 			                 "                                     change routes NPCs already planned; dr replan does" },
-			HelpLine{ false, "dr status                            show patch file, door, destination, capture armed" },
+			HelpLine{ true, "dr set-who all|player|npcs            who the entry being built applies to (default all; written to the entry as who:<value>)" },
+			HelpLine{ true, "dr set-prompt [<text>]              the door prompt's text for the entry being built (no text = automatic: the destination's name; written as prompt:<text>)" },
+			HelpLine{ false, "dr check [<file>]                    check the active entries (or every entry of one patch file) for problems: a last way into an interior removed, no door out, ..." },
+			HelpLine{ true, "dr enable-editing                    turn editing on until you quit the game (DoorRedirect.ini is not changed)" },
+			HelpLine{ true, "dr disable-editing                   turn that off again (only if DoorRedirect.ini says bEnableEditing = 0)" },
+			HelpLine{ false, "dr status                            show patch file, door, destination, who, capture armed" },
 			HelpLine{ false, "dr help                              this list" },
 		};
 
@@ -1212,6 +1330,11 @@ namespace Console
 			Command{ { "open-file" }, OpenFile, true },
 			Command{ { "cancel" }, Cancel },  // a waiting capture can always be canceled; ending a patch is editing (checked inside)
 			Command{ { "reload" }, Reload },
+		Command{ { "check" }, CheckPatches },
+		Command{ { "set-who" }, SetWho, true },
+		Command{ { "set-prompt" }, SetPrompt, true },
+		Command{ { "enable-editing" }, EnableEditing },
+		Command{ { "disable-editing" }, DisableEditing },
 			Command{ { "replan" }, Replan },
 			Command{ { "status" }, Status },
 			Command{ { "help" }, Help },
@@ -1310,6 +1433,28 @@ namespace Console
 				lines.insert(lines.end(), planner.begin(), planner.end());
 			} else {
 				lines.push_back("DR: Planner: this entry doesn't change NPC routes now (who is player, the destination is still pending, or the door state refuses it): the vanilla far side");
+			}
+
+			// 0.7b: the prompt the player sees, and the coarse search (travel-time and route estimates).
+			if (!Game::PromptHookWanted()) {
+				lines.push_back("DR: Prompt: the hook is off (bPromptHook = 0): the game's own destination name");
+			} else if (!Hooks::PromptHookInstalled()) {
+				lines.push_back("DR: Prompt: the hook is not installed (see DoorRedirect.log): the game's own destination name");
+			} else if (const auto prompt = Game::PromptFor(door)) {
+				lines.push_back(std::format("DR: Prompt: the player sees \"{}\" ({})", prompt->text,
+					prompt->custom ? "the entry's prompt:<text>" : "automatic: the destination's name"));
+			} else {
+				lines.push_back("DR: Prompt: the game's own destination name (the entry is for NPCs only, its destination is still pending, the door state refuses it, or the destination has no name)");
+			}
+			if (!Game::CoarseSearchHookWanted()) {
+				lines.push_back("DR: Coarse search: the hook is off (bCoarseSearchHook = 0): travel-time and route estimates use the vanilla destination");
+			} else if (!Hooks::CoarseSearchHookInstalled()) {
+				lines.push_back("DR: Coarse search: the hook is not installed (see DoorRedirect.log): travel-time and route estimates use the vanilla destination");
+			} else if (const auto decision = Game::RedirectForSearch(door)) {
+				lines.push_back(std::format("DR: Coarse search: travel-time and route estimates use {} at {}", PlaceText(decision->interior, decision->interior ? nullptr : decision->world),
+					PosText(decision->position)));
+			} else {
+				lines.push_back("DR: Coarse search: this entry doesn't change travel-time and route estimates now (who is player, the destination is still pending, or the door state refuses it)");
 			}
 		} else {
 			lines.push_back("DR: DoorRedirect: no rule for this door");

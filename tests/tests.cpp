@@ -1,5 +1,6 @@
 // Unit tests for DoorRedirect's rule files, conditions and CRC (no game needed). Run by ctest, or: build\...\door_tests.exe
 
+#include "Checks.h"
 #include "Condition.h"
 #include "Crc32.h"
 #include "ExteriorGrid.h"
@@ -727,6 +728,331 @@ int main()
 		Check(PatchFile::FormatGameTime(12.5f, 8.0f, 99, 201) == "12:30, 8 Evening Star, 4E 201", "time: an impossible month is clamped");
 	}
 
+	// --- 0.7: named fields in patch entries (who:, prompt:).
+	{
+		const auto one = [](std::string_view a_line) { return PatchFile::Parse(a_line, "n_DOOR.ini"); };
+		const std::string head = "Door = 0x1~A.esm|1|2|3|0x10~A.esm";
+
+		auto r = one(head + "\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kAll && !r.rules[0].prompt, "named: no named field means who all, no prompt");
+		r = one(head + "|||who:npcs\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kNpcs && r.rules[0].placement == Rules::Placement::kNavmesh && !r.rules[0].angleDegrees,
+			"named: who:npcs after empty positional fields");
+		r = one(head + "|N|-10|safe|who:player\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kPlayer && r.rules[0].placement == Rules::Placement::kSafe &&
+				r.rules[0].compassDegrees && *r.rules[0].compassDegrees == 0.0f && r.rules[0].tiltDegrees == -10.0f,
+			"named: who:player after all eight positional fields");
+		r = one(head + "|who:player\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kPlayer, "named: right after the destination");
+		r = one(head + "|  WHO :  NPCs  \n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kNpcs, "named: key and value ignore case and spaces");
+		r = one(head + "|prompt: Go down to the cellar |who:npcs\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kNpcs && r.rules[0].prompt && *r.rules[0].prompt == "Go down to the cellar",
+			"named: prompt is stored (trimmed), any order");
+		r = one(head + "|who:player|prompt:Hi\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kPlayer && r.rules[0].prompt && *r.rules[0].prompt == "Hi", "named: who then prompt");
+		r = one(head + "|prompt:\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && !r.rules[0].prompt, "named: an empty prompt is no prompt");
+		r = one(head + "|who:npcs|\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kNpcs, "named: a trailing '|' is ignored");
+		r = one("Door-Conditional = IS:A.esp|" + head.substr(7) + "|who:npcs\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kNpcs && !r.rules[0].whenText.empty(), "named: with a condition");
+		r = one("Door = {\n  0x1~A.esm|1|2|3|0x10~A.esm|||\n  ; who it is for\n  who:npcs\n}\nDoor = 0x2~A.esm|1|2|3|0x10~A.esm\n");
+		Check(r.errors.empty() && r.rules.size() == 2 && r.rules[0].who == Rules::Who::kNpcs && r.rules[1].who == Rules::Who::kAll, "named: in a multi-line brace entry");
+		r = one("Door = { 0x1~A.esm|1|2|3|0x10~A.esm|who:player }\n");
+		Check(r.errors.empty() && r.rules.size() == 1 && r.rules[0].who == Rules::Who::kPlayer, "named: in a one-line brace entry");
+
+		r = one(head + "|who:everyone\n");
+		Check(r.rules.empty() && r.errors.size() == 1 && r.errors[0].find("who must be all, player or npcs") != std::string::npos, "named: a bad who value is an error");
+		r = one(head + "|foo:bar\n");
+		Check(r.rules.empty() && r.errors.size() == 1 && r.errors[0].find("unknown named field 'foo:'") != std::string::npos, "named: an unknown key is an error");
+		r = one(head + "|who:npcs|who:player\n");
+		Check(r.rules.empty() && r.errors.size() == 1 && r.errors[0].find("twice") != std::string::npos, "named: who twice is an error");
+		r = one(head + "|prompt:a|prompt:b\n");
+		Check(r.rules.empty() && r.errors.size() == 1, "named: prompt twice is an error");
+		r = one(head + "|who:npcs|N\n");
+		Check(r.rules.empty() && r.errors.size() == 1 && r.errors[0].find("must be last") != std::string::npos, "named: a positional field after a named one is an error");
+		r = one("Door = 0x1~A.esm|1|2|3|who:npcs\n");
+		Check(r.rules.empty() && r.errors.size() == 1 && r.errors[0].find("destination") != std::string::npos, "named: the destination can't be replaced by a named field");
+		r = one(head + "|N|0|safe|extra\n");
+		Check(r.rules.empty() && r.errors.size() == 1 && r.errors[0].find("got 9 field(s)") != std::string::npos, "named: a ninth positional field is still an error");
+		r = one(head + "|angle:5\n");
+		Check(r.rules.empty() && r.errors.size() == 1, "named: unknown key angle: is an error, not an angle");
+		r = one(head + "|nope\n");
+		Check(r.rules.empty() && r.errors.size() == 1, "named: a sixth field that is not an angle is still an error");
+
+		// what the game writes
+		PatchFile::EntryFields f;
+		f.door = "0x1~A.esm";
+		f.cell = "0x10~A.esm";
+		f.x = 1; f.y = 2; f.z = 3; f.angle = 90; f.tilt = 0;
+		const auto plain = PatchFile::FormatEntry(f);
+		Check(plain == "Door = 0x1~A.esm|1.00|2.00|3.00|0x10~A.esm|90.00|0.00|navmesh", "format: who all writes no who field");
+		f.who = "npcs";
+		Check(PatchFile::FormatEntry(f) == plain + "|who:npcs", "format: who npcs is written last");
+		f.who = "player";
+		Check(PatchFile::FormatEntry(f) == plain + "|who:player", "format: who player is written last");
+		const auto back = one(PatchFile::FormatEntry(f) + "\n");
+		Check(back.errors.empty() && back.rules.size() == 1 && back.rules[0].who == Rules::Who::kPlayer && back.rules[0].angleDegrees && *back.rules[0].angleDegrees == 90.0f,
+			"format: what is written parses back");
+		const auto listed = PatchFile::ListEntries(PatchFile::FormatEntry(f) + "\n");
+		Check(listed.size() == 1 && listed[0].valid && listed[0].door == "0x1~A.esm" && listed[0].destination == "0x10~A.esm", "format: list-entries still reads an entry with who");
+	}
+
+	// --- 0.7: patch checks (the game-free analysis).
+	{
+		// Cells: 1 an exterior (Tamriel's grid cell), 100 interior "Inn", 200 interior "Cellar", 300 interior "Shop", 5 and 6 exteriors.
+		// Doors: 10 (in cell 1) leads into the Inn; its counterpart 11 stands in the Inn and leads back to cell 1.
+		//        12 (in cell 6) is a second way into the Inn; its counterpart 13 stands in the Inn.
+		//        20 (in cell 5) leads into the Cellar; its counterpart 21 stands in the Cellar. 30/31 are Shop <-> cell 5.
+		Checks::DoorMap map;
+		const auto      add = [&](std::uint32_t id, std::uint32_t cell, bool cellInterior, std::uint32_t linked, std::uint32_t dest, bool destInterior, bool mutual = true) {
+            Checks::DoorRec r;
+            r.id = id; r.cell = cell; r.cellInterior = cellInterior; r.linked = linked; r.dest = dest; r.destInterior = destInterior; r.mutual = mutual;
+            map.doors.emplace(id, r);
+            ++map.considered;
+		};
+		add(10, 1, false, 11, 100, true);
+		add(11, 100, true, 10, 1, false);
+		add(12, 6, false, 13, 100, true);
+		add(13, 100, true, 12, 6, false);
+		add(20, 5, false, 21, 200, true);
+		add(21, 200, true, 20, 5, false);
+		add(30, 5, false, 31, 300, true);
+		add(31, 300, true, 30, 5, false);
+		map.Index();
+		Check(map.intoCell[100].size() == 2 && map.intoCell[200].size() == 1 && !map.intoCell.contains(1), "checks: the door map indexes interior destinations");
+		Check(map.inCell[100] == 2 && map.inCell[1] == 1 && !map.inCell.contains(999), "checks: and the doors standing in each cell");
+
+		const std::map<std::uint32_t, std::string> cells{ { 1, "WhiterunExt" }, { 100, "Inn" }, { 200, "Cellar" }, { 300, "Shop" } };
+		const auto names = [&](Checks::Input& a_in) {
+			a_in.map = &map;
+			a_in.cellName = [&](std::uint32_t id) { return cells.at(id); };
+			a_in.doorName = [](std::uint32_t id) { return std::format("0x{:X}~T.esm", id); };
+		};
+		const auto entry = [](std::uint32_t door, Rules::Who who, std::uint32_t destInterior, std::string destName) {
+			Checks::Entry e;
+			e.file = "T_DOOR.ini";
+			e.line = 7;
+			e.doorId = door;
+			e.doorToken = std::format("0x{:X}~T.esm", door);
+			e.who = who;
+			e.destInterior = destInterior;
+			e.destName = std::move(destName);
+			e.destDoors = 3;
+			return e;
+		};
+		const auto redirect = [](std::uint32_t door, Rules::Who who, std::uint32_t dest) { return Checks::Redirect{ door, who, dest }; };
+		const auto problemsOf = [](const Checks::Result& r) {
+			std::string text;
+			for (const auto& l : r.lines) {
+				text += l.text + "\n";
+			}
+			return text;
+		};
+
+		// (a) the last way into the Inn is door 12 only if 10 is redirected: with 12 still leading in, nothing is orphaned
+		{
+			Checks::Input in;
+			names(in);
+			in.redirects[10] = redirect(10, Rules::Who::kAll, 200);
+			in.entries.push_back(entry(10, Rules::Who::kAll, 200, "Cellar"));
+			auto r = Checks::Run(in);
+			Check(r.entries == 1 && r.problems == 0, "checks a: door 12 still leads into the Inn, so redirecting door 10 orphans nothing");
+			Check(Checks::WaysInto(in, 100, true) == 1 && Checks::WaysInto(in, 100, false) == 1, "checks a: one way into the Inn is left for both");
+
+			// both ways redirected away for everyone: door 12's entry is now the last way
+			in.redirects[12] = redirect(12, Rules::Who::kAll, 300);
+			in.entries.push_back(entry(12, Rules::Who::kAll, 300, "Shop"));
+			r = Checks::Run(in);
+			Check(Checks::WaysInto(in, 100, true) == 0 && Checks::WaysInto(in, 100, false) == 0, "checks a: no way into the Inn for anyone");
+			Check(r.problems == 2 && r.lines[0].kind == Checks::Kind::kProblem, "checks a: both entries are reported");
+			Check(r.lines[0].text ==
+					"DR: T_DOOR.ini line 7: door 0xA~T.esm was the last way into Inn: nothing leads there any more (both). Its residents can't get home. Add an entry that leads into Inn (for example a return door).",
+				"checks a: the exact text, both");
+		}
+		{
+			// player-only: NPCs still use the vanilla doors
+			Checks::Input in;
+			names(in);
+			in.redirects[10] = redirect(10, Rules::Who::kPlayer, 200);
+			in.redirects[12] = redirect(12, Rules::Who::kPlayer, 300);
+			in.entries.push_back(entry(12, Rules::Who::kPlayer, 300, "Shop"));
+			auto r = Checks::Run(in);
+			Check(Checks::WaysInto(in, 100, true) == 0 && Checks::WaysInto(in, 100, false) == 2, "checks a: player-only entries leave both doors for NPCs");
+			Check(r.problems == 1 && r.lines[0].text.find("(player). Its residents") != std::string::npos, "checks a: only the player is cut off");
+
+			// npcs-only
+			in.redirects[10] = redirect(10, Rules::Who::kNpcs, 200);
+			in.redirects[12] = redirect(12, Rules::Who::kNpcs, 300);
+			in.entries[0] = entry(12, Rules::Who::kNpcs, 300, "Shop");
+			r = Checks::Run(in);
+			Check(r.problems == 1 && r.lines[0].text.find("(NPCs). Its residents") != std::string::npos, "checks a: only NPCs are cut off");
+
+			// a mixed set: the player is cut off by an 'all' entry, the second door redirected for npcs only
+			in.redirects[10] = redirect(10, Rules::Who::kAll, 200);
+			in.redirects[12] = redirect(12, Rules::Who::kNpcs, 300);
+			Check(Checks::WaysInto(in, 100, true) == 1 && Checks::WaysInto(in, 100, false) == 0, "checks a: door 12 stays a way for the player when its entry is npcs-only");
+		}
+		{
+			// another door redirected INTO the Inn is a way (even one that isn't in the map)
+			Checks::Input in;
+			names(in);
+			in.redirects[10] = redirect(10, Rules::Who::kAll, 200);
+			in.redirects[12] = redirect(12, Rules::Who::kAll, 300);
+			in.redirects[999] = redirect(999, Rules::Who::kAll, 100);
+			in.redirects[30] = redirect(30, Rules::Who::kPlayer, 100);  // a known door whose vanilla link is elsewhere, redirected into the Inn for the player
+			in.entries.push_back(entry(12, Rules::Who::kAll, 300, "Shop"));
+			const auto r = Checks::Run(in);
+			Check(Checks::WaysInto(in, 100, true) == 2 && Checks::WaysInto(in, 100, false) == 1, "checks a: redirects into the Inn count for the audience they apply to");
+			Check(r.problems == 0, "checks a: so door 12's entry orphans nothing");
+			// a redirect to the same cell is no change
+			in.redirects.clear();
+			in.redirects[10] = redirect(10, Rules::Who::kAll, 100);
+			in.entries.clear();
+			in.entries.push_back(entry(10, Rules::Who::kAll, 100, "Inn"));
+			Check(Checks::Run(in).problems == 0, "checks a: an entry that leads into the same interior orphans nothing");
+		}
+		{
+			// an exterior vanilla destination, an unknown door and a pending entry are not checked for (a)
+			Checks::Input in;
+			names(in);
+			in.redirects[11] = redirect(11, Rules::Who::kAll, 300);
+			in.entries.push_back(entry(11, Rules::Who::kAll, 300, "Shop"));
+			in.entries.push_back(entry(555, Rules::Who::kAll, 300, "Shop"));
+			Check(Checks::Run(in).problems == 0, "checks a: a door that leads outside, or isn't in the map, has no interior to orphan");
+		}
+
+		// (b) no door out
+		{
+			Checks::Input in;
+			names(in);
+			in.redirects[20] = redirect(20, Rules::Who::kAll, 300);
+			auto e = entry(20, Rules::Who::kAll, 300, "Shop");
+			e.destDoors = 0;
+			in.entries.push_back(e);
+			auto r = Checks::Run(in);
+			bool found = false;
+			for (const auto& l : r.lines) {
+				found = found || l.text == "DR: T_DOOR.ini line 7: destination Shop has no door out.";
+			}
+			Check(found, "checks b: a destination with no load door is a problem");
+			Check(problemsOf(r).find("destination Shop has no door out.") != std::string::npos, "checks b: the exact text");
+			in.entries[0].destDoors = std::nullopt;
+			Check(problemsOf(Checks::Run(in)).find("no door out") == std::string::npos, "checks b: an unknown door count (cell not loaded) is not a problem");
+			in.entries[0].destDoors = 1;
+			Check(problemsOf(Checks::Run(in)).find("no door out") == std::string::npos, "checks b: one door is enough");
+			in.entries[0].destInterior = 0;  // an exterior destination
+			in.entries[0].destDoors = 0;
+			Check(problemsOf(Checks::Run(in)).find("no door out") == std::string::npos, "checks b: only interiors are checked");
+		}
+
+		// (c) the way back
+		{
+			Checks::Input in;
+			names(in);
+			in.redirects[10] = redirect(10, Rules::Who::kAll, 200);
+			in.redirects[12] = redirect(12, Rules::Who::kAll, 200);  // keeps the Inn from being orphaned? no: only 10 and 12 lead in, both gone
+			in.entries.push_back(entry(10, Rules::Who::kAll, 200, "Cellar"));
+			auto r = Checks::Run(in);
+			bool note = false;
+			for (const auto& l : r.lines) {
+				note = note || (l.kind == Checks::Kind::kNote &&
+								l.text == "DR: T_DOOR.ini line 7: the way back from Inn (door 0xB~T.esm) still comes out at 0xA~T.esm, which now leads to Cellar. Consider an entry for 0xB~T.esm too.");
+			}
+			Check(note, "checks c: the exact note about the way back");
+			// once per pair: a second active entry for the same door (or its twin) says nothing more
+			in.entries.push_back(entry(10, Rules::Who::kAll, 200, "Cellar"));
+			r = Checks::Run(in);
+			Check(std::ranges::count_if(r.lines, [](const Checks::Line& l) { return l.kind == Checks::Kind::kNote; }) == 1, "checks c: only once per door pair");
+			// the way back has an entry of its own
+			in.entries.clear();
+			in.entries.push_back(entry(10, Rules::Who::kAll, 200, "Cellar"));
+			in.redirects[11] = redirect(11, Rules::Who::kAll, 300);
+			r = Checks::Run(in);
+			Check(std::ranges::none_of(r.lines, [](const Checks::Line& l) { return l.kind == Checks::Kind::kNote; }), "checks c: no note when the way back has its own entry");
+			// not mutual: the counterpart does not lead back to this door
+			map.doors[10].mutual = false;
+			in.redirects.erase(11);
+			r = Checks::Run(in);
+			Check(std::ranges::none_of(r.lines, [](const Checks::Line& l) { return l.kind == Checks::Kind::kNote; }), "checks c: no note when the counterpart leads somewhere else");
+			map.doors[10].mutual = true;
+			// a note is not a problem, and the summary counts both
+			in.redirects[11] = redirect(11, Rules::Who::kAll, 300);
+			in.redirects.erase(11);
+			r = Checks::Run(in);
+			Check(r.notes == 1 && r.Summary().starts_with("DR: Checked 1 entries: ") && r.Summary().ends_with("note(s)."), "checks c: the summary line");
+		}
+
+		// (d) exterior cell mismatch
+		{
+			Checks::Input in;
+			names(in);
+			auto e = entry(555, Rules::Who::kAll, 0, "Tamriel");
+			e.namesCell = true;
+			e.cellName = "WhiterunExt";
+			e.cellGrid = Checks::Grid{ 5, -12 };
+			e.positionGrid = Checks::Grid{ 6, -12 };
+			in.entries.push_back(e);
+			auto r = Checks::Run(in);
+			Check(r.problems == 1 && r.lines[0].text.starts_with("DR: T_DOOR.ini line 7: names cell WhiterunExt but its position is in cell 6,-12"), "checks d: a position outside the named cell is a problem");
+			in.entries[0].positionGrid = Checks::Grid{ 5, -12 };
+			Check(Checks::Run(in).lines.empty(), "checks d: the same cell is fine");
+			in.entries[0].cellGrid = std::nullopt;
+			r = Checks::Run(in);
+			Check(r.problems == 0 && r.notes == 1 && r.lines[0].text.find("couldn't be checked") != std::string::npos, "checks d: an unknown cell is a note that it couldn't be checked");
+		}
+
+		// (e) invalid and pending entries; shadowed entries; JSON rule names
+		{
+			Checks::Input in;
+			names(in);
+			Checks::Entry bad;
+			bad.file = "T_DOOR.ini";
+			bad.line = 3;
+			bad.state = Checks::State::kInvalid;
+			bad.reason = "door 0x1~Gone.esm: plugin not loaded";
+			in.entries.push_back(bad);
+			Checks::Entry wait;
+			wait.file = "T_DOOR.ini";
+			wait.line = 4;
+			wait.doorToken = "0x5~T.esm";
+			wait.destCellToken = "0x9731~Skyrim.esm";
+			wait.state = Checks::State::kPending;
+			in.entries.push_back(wait);
+			Checks::Entry json;
+			json.file = "x.json";
+			json.ini = false;
+			json.line = 2;
+			json.state = Checks::State::kInvalid;
+			json.reason = "destination not found";
+			in.entries.push_back(json);
+			const auto r = Checks::Run(in);
+			Check(r.entries == 3 && r.problems == 2 && r.notes == 1, "checks e: invalid entries are problems, a pending one is a note");
+			Check(r.lines[0].text == "DR: T_DOOR.ini line 3: entry is not used: door 0x1~Gone.esm: plugin not loaded", "checks e: the invalid text");
+			Check(r.lines[1].kind == Checks::Kind::kNote && r.lines[1].text.find("0x9731~Skyrim.esm hasn't loaded yet") != std::string::npos, "checks e: the pending text names the cell");
+			Check(r.lines[2].text.starts_with("DR: x.json rule 2: "), "checks e: a JSON entry is 'rule n'");
+			Check(r.Summary() == "DR: Checked 3 entries: 2 problem(s), 1 note(s).", "checks: the summary line");
+
+			// a shadowed entry (file mode) is checked for its destination, not for orphans
+			Checks::Input shadow;
+			names(shadow);
+			shadow.redirects[12] = redirect(12, Rules::Who::kAll, 300);
+			shadow.redirects[10] = redirect(10, Rules::Who::kAll, 300);
+			auto s = entry(10, Rules::Who::kAll, 200, "Cellar");
+			s.state = Checks::State::kShadowed;
+			s.destDoors = 0;
+			shadow.entries.push_back(s);
+			const auto rs = Checks::Run(shadow);
+			Check(rs.problems == 1 && problemsOf(rs).find("no door out") != std::string::npos && problemsOf(rs).find("last way") == std::string::npos,
+				"checks: a shadowed entry gets the destination checks only");
+		}
+
+		Check(Checks::NoticeText(3) == "DR: DoorRedirect found 3 problem(s) in patch files. Run 'dr check' in the console.", "checks: the notification text");
+		Checks::Input none;
+		Check(Checks::Run(none).entries == 0 && Checks::Run(none).Summary() == "DR: Checked 0 entries: 0 problem(s), 0 note(s).", "checks: nothing to check");
+	}
+
 	// --- Supported game versions (user decision 2026-12-11: exactly 1.6.1170 and 1.7.104).
 	{
 		Check(GameSupport::IsSupported({ 1, 7, 104, 0 }) && GameSupport::IsSupported({ 1, 6, 1170, 0 }), "game: 1.7.104 and 1.6.1170 are supported");
@@ -738,6 +1064,61 @@ int main()
 		Check(GameSupport::UnsupportedNotice({ 1, 6, 1179, 0 }) ==
 				"DoorRedirect: game version 1.6.1179 isn't supported (1.6.1170 and 1.7.104 are). Doors work normally.",
 			"game: the notification text for an unsupported version");
+	}
+
+	// --- 0.7b: the prompt text (dr set-prompt), prompt:<text> in an entry, the per-version site offsets of the coarse search.
+	{
+		Check(PatchFile::PromptError("Go down to the cellar").empty(), "prompt: plain text is fine");
+		Check(PatchFile::PromptError("Exit: Whiterun (100% safe); mind the step").empty(), "prompt: ':', '%', ';' and parentheses are fine");
+		Check(PatchFile::PromptError("a|b") == "can't contain '|'" && PatchFile::PromptError("|").find("'|'") != std::string::npos, "prompt: '|' is refused");
+		Check(PatchFile::PromptError("two\nlines").find("control") != std::string::npos && PatchFile::PromptError("tab\there").find("control") != std::string::npos &&
+				PatchFile::PromptError(std::string("del\x7f")).find("control") != std::string::npos,
+			"prompt: control characters are refused");
+		Check(PatchFile::PromptError(std::string(PatchFile::kMaxPromptLength, 'x')).empty(), "prompt: the longest allowed text is fine");
+		Check(PatchFile::PromptError(std::string(PatchFile::kMaxPromptLength + 1, 'x')).find("too long") != std::string::npos, "prompt: one character more is refused");
+		Check(PatchFile::PromptError("").empty(), "prompt: no text is fine (it means automatic; the command handles it)");
+
+		PatchFile::EntryFields fields{ "0x16072~Skyrim.esm", "0x9712~Skyrim.esm", 1.0, 2.0, 3.0, 90.0, 0.0, "navmesh" };
+		const std::string      base = "Door = 0x16072~Skyrim.esm|1.00|2.00|3.00|0x9712~Skyrim.esm|90.00|0.00|navmesh";
+		Check(PatchFile::FormatEntry(fields) == base, "prompt: no prompt writes nothing");
+		fields.prompt = "Go down to the cellar";
+		Check(PatchFile::FormatEntry(fields) == base + "|prompt:Go down to the cellar", "prompt: written as the last field, who all not written");
+		fields.who = "npcs";
+		Check(PatchFile::FormatEntry(fields) == base + "|who:npcs|prompt:Go down to the cellar", "prompt: after who");
+		fields.who = "all";
+		fields.prompt = "Exit: the Market (who:player) 100%";
+
+		const auto entry = PatchFile::FormatEntry(fields);
+		const auto parsed = PatchFile::Parse(entry + "\n", "p_DOOR.ini");
+		Check(parsed.errors.empty() && parsed.rules.size() == 1 && parsed.rules[0].prompt && *parsed.rules[0].prompt == fields.prompt &&
+				parsed.rules[0].who == Rules::Who::kAll && parsed.rules[0].placement == Rules::Placement::kNavmesh && parsed.rules[0].angleDegrees &&
+				*parsed.rules[0].angleDegrees == 90.0f,
+			"prompt: an entry with a ':' and a who: inside its text parses back unchanged");
+
+		fields.who = "player";
+		fields.prompt = "  Back to the street ";  // the parser trims, as for any field
+		const auto both = PatchFile::Parse(PatchFile::FormatEntry(fields) + "\n", "p_DOOR.ini");
+		Check(both.errors.empty() && both.rules.size() == 1 && both.rules[0].who == Rules::Who::kPlayer && both.rules[0].prompt && *both.rules[0].prompt == "Back to the street",
+			"prompt: who and prompt round-trip together, the text trimmed");
+		fields.prompt = "";
+		const auto none = PatchFile::Parse(PatchFile::FormatEntry(fields) + "\n", "p_DOOR.ini");
+		Check(none.errors.empty() && none.rules.size() == 1 && !none.rules[0].prompt, "prompt: no prompt round-trips as none");
+
+		// Appending the entry to a patch file keeps the whole text on one line.
+		const auto appended = PatchFile::Append("", "a note", PatchFile::FormatEntry({ "0x1~A.esm", "0x2~A.esm", 0, 0, 0, 0, 0, "navmesh", "all", "Cellar" }));
+		Check(appended.entryLine == 2 && appended.content == "; a note\nDoor = 0x1~A.esm|0.00|0.00|0.00|0x2~A.esm|0.00|0.00|navmesh|prompt:Cellar\n", "prompt: appended as one line");
+
+		// The coarse search's 30933 offsets: identical on both versions up to +0x31C, 7 lower from +0x31D on in 1.6.1170.
+		using GameSupport::SearchOffset;
+		const GameSupport::Version v17{ 1, 7, 104, 0 }, v16{ 1, 6, 1170, 0 };
+		Check(SearchOffset(v17, 0x3CA) == 0x3CA && SearchOffset(v17, 0xBB) == 0xBB, "search: 1.7.104 keeps every offset");
+		Check(SearchOffset(v16, 0xBB) == 0xBB && SearchOffset(v16, 0x12C) == 0x12C && SearchOffset(v16, 0x134) == 0x134 && SearchOffset(v16, 0x31C) == 0x31C,
+			"search: 1.6.1170 keeps the early offsets");
+		Check(SearchOffset(v16, 0x36B) == 0x364 && SearchOffset(v16, 0x373) == 0x36C && SearchOffset(v16, 0x388) == 0x381 && SearchOffset(v16, 0x390) == 0x389 &&
+				SearchOffset(v16, 0x3A3) == 0x39C && SearchOffset(v16, 0x3AB) == 0x3A4 && SearchOffset(v16, 0x3C2) == 0x3BB && SearchOffset(v16, 0x3CA) == 0x3C3,
+			"search: 1.6.1170's eight late sites are 7 lower");
+		Check(SearchOffset(v16, 0x31D) == 0x316, "search: the shift starts at +0x31D");
+		Check(!SearchOffset({ 1, 6, 1179, 0 }, 0xBB) && !SearchOffset({ 1, 5, 97, 0 }, 0xBB), "search: an unsupported version has no offsets");
 	}
 
 	std::cout << std::format("{} checks, {} failed\n", g_checks, g_failures);

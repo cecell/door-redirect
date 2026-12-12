@@ -19,6 +19,7 @@ namespace Session
 		// ---- the reminder after loading a save
 
 		std::atomic<bool> g_reminderPending{ false };
+		std::optional<std::string> g_startupNotice;  // 0.7: set at kDataLoaded, shown by OnPostLoad
 
 		void ShowReminder()
 		{
@@ -108,8 +109,18 @@ namespace Session
 		}
 	}
 
+	void SetStartupNotice(std::string a_text)
+	{
+		g_startupNotice = std::move(a_text);
+	}
+
 	void OnPostLoad()
 	{
+		if (g_startupNotice) {
+			auto text = std::move(*g_startupNotice);
+			g_startupNotice.reset();
+			Notice(std::move(text));
+		}
 		if (g_state.patch.empty()) {
 			return;
 		}

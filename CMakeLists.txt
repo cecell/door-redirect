@@ -46,6 +46,7 @@ set(CORE_SOURCES
 	src/Condition.cpp
 	src/Rules.cpp
 	src/PatchFile.cpp
+	src/Checks.cpp
 )
 
 add_commonlibsse_plugin(${PROJECT_NAME}

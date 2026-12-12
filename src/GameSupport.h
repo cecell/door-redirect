@@ -3,11 +3,13 @@
 #include <array>
 #include <cstddef>
 #include <format>
+#include <optional>
 #include <string>
 
 // Which game versions DoorRedirect supports (user decision 2026-12-11: exactly Skyrim AE 1.6.1170 and 1.7.104).
 // Every engine address, call-site offset, vtable slot and prologue the hooks use was compared between the two builds
-// (docs/research/door-redirect-1.6.1170-port.md): they are identical, so there is no per-version value table; the
+// (docs/research/door-redirect-1.6.1170-port.md): they are identical (0.7b: except the late sites of function 30933, see
+// SearchOffset below), so there is no per-version value table beyond that one; the
 // install-time checks in Hooks.cpp and ConsoleHook.cpp stay on and run on both builds. A version outside this list
 // installs nothing (main.cpp) and tells the player once after a save loads.
 //
@@ -57,6 +59,24 @@ namespace GameSupport
 			text += VersionText(kSupported[i]);
 		}
 		return text;
+	}
+
+	// 0.7b: TeleportDoorSearch::GetNeighbors (ID 30933) is the one function that differs between the two builds
+	// (docs/research/door-prompt-and-coarse-search.md section 2.1): from +0x31D on, 1.6.1170's code sits 7 bytes lower than
+	// 1.7.104's (the new node's two zero-init stores are missing). The 1.6.1170 offset of a site is its 1.7.104 offset minus 7
+	// when that is >= 0x31D. nullopt = a version that isn't supported: nothing is hooked there.
+	inline constexpr std::size_t kSearchLateStart = 0x31D;
+	inline constexpr std::size_t kSearchLateShift = 7;
+
+	constexpr std::optional<std::size_t> SearchOffset(const Version& a_version, std::size_t a_offset17)
+	{
+		if (a_version == Version{ 1, 7, 104, 0 }) {
+			return a_offset17;
+		}
+		if (a_version == Version{ 1, 6, 1170, 0 }) {
+			return a_offset17 >= kSearchLateStart ? a_offset17 - kSearchLateShift : a_offset17;
+		}
+		return std::nullopt;
 	}
 
 	// The one notification the player sees on an unsupported version.

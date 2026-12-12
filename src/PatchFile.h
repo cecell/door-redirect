@@ -17,7 +17,8 @@ namespace PatchFile
 	// A compass letter (N NE E SE S SW W NW, any case) -> degrees on the player's compass (N 0, E 90 ...).
 	std::optional<float> ParseCompass(std::string_view a_text);
 
-	// What the game writes for one entry (all 8 fields, 2 decimals).
+	// What the game writes for one entry (all 8 positional fields, 2 decimals, then `|who:npcs` / `|who:player` when not all).
+	// 0.7: after the positional fields an entry may carry named fields `<key>:<value>` (keys who, prompt; any order, case-insensitive).
 	struct EntryFields
 	{
 		std::string door;   // "0x16072~Skyrim.esm"
@@ -26,8 +27,15 @@ namespace PatchFile
 		double      angle{ 0 };
 		double      tilt{ 0 };
 		std::string placement{ "navmesh" };
+		std::string who{ "all" };  // all, player or npcs; written as a trailing `who:<value>` field only when not "all"
+		std::string prompt;        // 0.7b: the door prompt's text; written as a last `prompt:<text>` field only when not empty
 	};
 	std::string FormatEntry(const EntryFields& a_entry);
+
+	// 0.7b `dr set-prompt <text>`: "" if the text can be written to an entry, else why not (for "DR: The prompt <why>."). The text
+	// is as typed (the caller trims it): an entry's fields are separated by '|', and one entry is one line.
+	inline constexpr std::size_t kMaxPromptLength = 120;
+	std::string PromptError(std::string_view a_text);
 
 	// "0x" + uppercase hex, no padding.
 	std::string Hex(std::uint32_t a_value);

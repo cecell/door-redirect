@@ -105,7 +105,7 @@ Door-Conditional = {
 }
 ```
 
-`Door = <door>|<x>|<y>|<z>|<destination cell>[|<angle>[|<tilt>[|<placement>]]]`
+`Door = <door>|<x>|<y>|<z>|<destination cell>[|<angle>[|<tilt>[|<placement>]]][|who:<all|player|npcs>][|prompt:<text>]`
 
 | field | meaning |
 |---|---|
@@ -117,6 +117,16 @@ Door-Conditional = {
 | `<placement>` | Optional: `navmesh` (default), `exact`, `ground` or `safe`, as in the table below. |
 
 An optional field may be left empty to take its default: `...|<cell>|||exact`.
+
+**Named fields (0.7).** After the positional fields (and after any empty ones) an entry may carry fields of the form
+`<key>:<value>`, in any order (key ignores case, the value is trimmed). A field is named if it comes after the fifth field and
+starts with a known key and `:`; an unknown key is a parse error (the entry is skipped and logged), and a positional field after
+a named one is an error too.
+
+| named field | meaning |
+|---|---|
+| `who:all` / `who:player` / `who:npcs` | Who the entry moves (default `all`), as `"who"` in a JSON rule. A `player` entry never changes NPC routes. `dr write-patch` writes `who:` only when it is not `all` (see `dr set-who`). Example: `Door = 0x16072~Skyrim.esm|1|2|3|0x9712~Skyrim.esm|||who:npcs` |
+| `prompt:<text>` | (0.7b) The text the player's door prompt and the map tooltip show for this door instead of the destination's name (see "Door prompt" below). The text may contain `:`, `%` and `;` but not `|`; leading and trailing spaces are dropped; an empty `prompt:` means no prompt (automatic). `dr write-patch` writes it when `dr set-prompt` set one. INI patch files only (JSON rules have no prompt). Example: `Door = 0x16072~Skyrim.esm|1|2|3|0x9712~Skyrim.esm|||prompt:Down to the cellar` |
 
 `Door-Conditional = { ... }` (hand-written; `Door = { ... }` works too) puts conditions in front of an entry, each followed
 by `|`. The braces may span lines; newlines after a `|` are fine; comment lines inside are skipped.
@@ -132,7 +142,7 @@ All conditions must hold (AND). At most 10 per entry; more is an error and the e
 isn't one of the four condition kinds starts the normal entry.
 
 A bad entry is skipped and logged (file, line, reason); the entries around it still work. Patch entries apply to the
-player and to NPCs.
+player and to NPCs unless `who:` says otherwise.
 
 ## The `dr` console command
 
@@ -160,6 +170,10 @@ the game (loading a save keeps it). To build a patch entry:
 | `dr door-info [<door>]` (alias `door`) | (0.6) Everything known about a door (see "Door info" below). |
 | `dr tp-door-dest [<door>] [force]` (alias `tp-arrival`) | (0.6) Go to where a door drops the player, check the spot and go back if it is unsafe (see below). |
 | `dr whereami` (alias `where`) | (0.6) Worldspace, cell, position, angles, navmesh triangle and the game's date and time. |
+| `dr check [<file>]` | (0.7) Check the active entries, or every entry of one patch file (`<file>` = name or `--<n>--`), for problems (see "Patch checks" below). Not an editing command. |
+| `dr set-prompt [<text>]` | (0.7b, editing) The door prompt text of the entry being built: `DR: Prompt for this entry: "<text>".` With no text it goes back to automatic (`DR: Prompt for this entry: automatic (the destination's name).`). `dr write-patch` writes it as `prompt:<text>` and loads the entry (nothing is written for automatic), then resets it to automatic; `dr status` and `dr print-dest` show it. Text containing `|` (or a control character, or longer than 120 characters) is refused. A pair of double quotes around the whole text is dropped. |
+| `dr set-who all\|player\|npcs` | (0.7, editing) Who the entry being built applies to. `dr write-patch` writes it as `who:<value>` (nothing for `all`) and then resets it to `all`; `dr status` and `dr print-dest` show it. |
+| `dr enable-editing` / `dr disable-editing` | (0.7) Turn editing on until you quit the game without touching `DoorRedirect.ini`, and off again (see "Editing switch"). Listed in `dr help` only while editing is on. |
 | `dr add-door` | Register the selected load door, or (nothing selected) the next load door you use. Also saves where you stand. If a door is already registered it only says so; run the command again (as the very next `dr` command) to replace it. When the door is registered, it tells you if the open patch file already has entries for it. |
 | `dr print-door` | Show the registered door. |
 | `dr deregister-door` / `dr dereg-door` | Forget the door (run it twice to confirm). |
@@ -276,6 +290,39 @@ print-door, print-dest, reload and replan always work. `dr help` lists the editi
 plus a line saying how to turn it on. The shipped `config\DoorRedirect.ini` has `bEnableEditing = 1` for development;
 release packages ship it as 0.
 
+Since 0.7 `dr enable-editing` turns editing on live (memory only, the INI is not changed): `DR: Editing is on until you quit the game
+(DoorRedirect.ini is not changed).` It stays on through `dr reload` until `dr disable-editing` or the end of the game.
+`dr disable-editing` only works when the INI itself says `bEnableEditing = 0` (as read at game start or by the last `dr reload`):
+then `DR: Editing is off.`; otherwise it says that editing is on in the INI and where to change it. Both commands always work
+and are listed by `dr help` only while editing is on.
+
+### Patch checks (0.7)
+
+`dr check` looks at every ACTIVE entry (the one that won for its door) against the current load order; `dr check <file>`
+looks at every entry of that patch file, including ones another entry beat (those get the destination checks only). It
+prints `DR: Checked <n> entries: <e> problem(s), <w> note(s).`, then one line per finding, and a `Door map` line saying how many load
+doors DoorRedirect could see. The same check runs when the game's data is loaded and after `dr reload` and is written to
+`DoorRedirect.log`; if it finds a problem, one notification `DR: DoorRedirect found <e> problem(s) in patch files. Run 'dr check'
+in the console.` appears after the first save loads (after `dr reload` the same text is printed to the console). Notes alone
+never notify. Findings (a, b, d and invalid entries are problems; c and pending entries are notes):
+
+- a. `... door <token> was the last way into <cell>: nothing leads there any more (player|NPCs|both). Its residents can't get home. ...`
+  The door's vanilla destination is an interior and no other load door still leads there for that audience (counting the
+  vanilla links of every known load door, minus doors an active entry sends elsewhere for that audience, plus doors an active entry
+  sends into it). `who:` is honoured: a `who:player` entry leaves the way open for NPCs.
+- b. `... destination <cell> has no door out.` The destination interior has no load door.
+- c. `... the way back from <cell> (door <door>) still comes out at <door>, which now leads to <place>. Consider an entry for <door> too.`
+  The counterpart door leads back to the redirected door and has no entry of its own (once per door pair).
+- d. `... names cell <cell> but its position is in cell <x,y>` An entry naming an exterior cell whose position lies in another cell
+  (a note if the cell isn't known yet, so it couldn't be checked).
+- e. Entries not used (plugin or door missing ...) are problems; entries waiting for an exterior cell to load are notes.
+
+The door map is built once when the game's data is loaded and again by `dr reload`: every reference in memory whose base is a door
+and that has teleport data, its linked door and that door's cell. Only references that are in memory are seen (persistent
+references, and the cells that are loaded), so a way into an interior from a cell that isn't loaded is not counted;
+the log line `Door map: ...` and the console line say how many doors were seen and how many had no linked door in memory. A
+destination cell that is not loaded and has no known door is not reported as "no door out" (it can't be told).
+
 ## NPC route planning (0.3)
 
 NPCs choose a route across load doors with the game's route planner, which asks every door on a possible route
@@ -322,6 +369,32 @@ What is left:
 At game start DoorRedirect still logs one line for every redirected door (for NPCs) whose vanilla partner has no rule
 of its own: `door L redirected; its vanilla partner D_in (cell X) still leads back to L: ...`.
 
+## Door prompt (0.7b)
+
+The text under the crosshair when you look at a load door (and the tooltip of a door marker on the map) says what the door
+leads to. For a door with an active entry for `all` or the `player` it now shows:
+
+- the entry's `prompt:<text>` if it has one, else
+- the destination's name, built as the game builds it for a vanilla door: the destination cell's full name for an interior;
+  for an exterior the place name (location, else the cell's name, else the worldspace's).
+
+The verb line ("Open", "Exit"...) and the "Locked" suffix stay vanilla. A door's own custom name (an ExtraTeleportName) is
+replaced too. An entry that still waits for its exterior cell to load, or that is for `npcs` only, or whose door-state checks
+refuse the door, keeps the vanilla name. `dr door-info` shows which name the player will see. `bPromptHook = 0` turns it off
+(read at game start). The names are kept for the whole session, so a `dr reload` or a save load never leaves the game with a
+stale one.
+
+Create one in game with `dr set-prompt Down to the cellar`, then `dr write-patch`.
+
+## Travel estimates (the coarse door search, 0.7b)
+
+The game also asks every load door where it leads when it estimates a trip: NPCs travelling while the player is away, escorts,
+fast-travel time, the quest-map route, the console's `CalcLowPathToPoint`. Since 0.7b those estimates use a redirected door's
+new destination (world, cell and arrival position) for entries that are for `all` or `npcs`. It is separate from the NPC route
+planner (which handles the NPC's own path in loaded cells). The 20 call sites inside the game's door search are hooked together
+or not at all; if any does not match, none is. With `bTrace` the log gets `coarse search: door <D>: destination is <place> (rule ...)`
+at most once per door per 10 s. `bCoarseSearchHook = 0` turns it off (read at game start).
+
 ## Settings
 
 `Data\SKSE\Plugins\DoorRedirect.ini`:
@@ -331,6 +404,8 @@ of its own: `door L redirected; its vanilla partner D_in (cell X) still leads ba
 bTrace = 0          ; 1 = log every use of a redirected door and why it did or didn't apply; for NPCs also where they are 1 s and 3 s after the door
 bPlannerHook = 1    ; 1 = NPCs plan their routes through a redirected door to its new destination (read at game start)
 bPlannerReverse = 1 ; 1 = (0.5) backwards route searches ignore an entry door whose partner is redirected elsewhere (read at game start)
+bPromptHook = 1     ; 1 = (0.7b) the door prompt and the map's door tooltip show the redirect's name (read at game start)
+bCoarseSearchHook = 1 ; 1 = (0.7b) travel-time and route estimates follow redirects (read at game start)
 bEnableEditing = 0  ; 1 = (0.6) the commands that change things work (read at game start and by dr reload; a missing key is 0)
 ```
 
@@ -355,4 +430,8 @@ there with the file and rule number.
   is the jail transfer, not door use; so there is no follower switch.)
 - The game preloads interiors that nearby doors lead to; a redirected destination isn't preloaded, so its loading
   screen may take a little longer.
-- The "Door to ..." prompt still names the original destination.
+- The coarse search (0.7b) answers from the rule for NPC-or-all entries only; a `who:player` entry does not change the
+  player's own travel-time and quest-route estimates (the search can't tell who asks). A route changed mid-search by
+  `dr reload` can be wrong once.
+- The "may this actor use this locked door" check of a locked redirected door (which reads the vanilla destination's owner)
+  and any red prompt colour are not changed by DoorRedirect.

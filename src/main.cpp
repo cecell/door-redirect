@@ -28,6 +28,9 @@ namespace
 			Console::InstallHook();  // after Console Command Extender (kPostLoad), so `dr` lines reach us first
 		} else if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			Game::LoadRules();  // the load order is known now; conditions are checked on every load of the rules
+			if (const auto checks = Game::RunLoadChecks(); checks.result.problems > 0) {
+				Session::SetStartupNotice(Checks::NoticeText(checks.result.problems));  // shown once, after the first save loads
+			}
 			Game::InstallCellEvents();
 			Placement::Install();
 			Session::Install();

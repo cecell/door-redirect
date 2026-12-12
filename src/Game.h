@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Checks.h"
 #include "PatchFile.h"
 #include "Rules.h"
 
@@ -14,6 +15,11 @@ namespace Game
 	// and by `dr reload` (RefreshSettings).
 	bool EditingEnabled();
 	void RefreshSettings();
+
+	// 0.7: `dr enable-editing` turns editing on in memory only (the INI is not changed); it survives `dr reload`. EditingFromIni is what
+	// the INI itself says (bEnableEditing = 1 as read at game start or by the last `dr reload`).
+	bool EditingFromIni();
+	void ForceEditing(bool a_on);
 
 	// Data\DoorRedirect (patch files, *_DOOR.ini).
 	std::filesystem::path PatchDir();
@@ -86,6 +92,33 @@ namespace Game
 	// [General] bTrace read from the INI right now: the ghost-door hooks are only installed when it is on.
 	bool TraceWantedAtLoad();
 
+	// 0.7b: [General] bPromptHook (default 1: the door prompt and the map tooltip show the redirect's name) and bCoarseSearchHook
+	// (default 1: travel-time and route estimates follow redirects), read from the INI right now (the hooks install at plugin load).
+	bool PromptHookWanted();
+	bool CoarseSearchHookWanted();
+
+	// 0.7b, for the coarse door search (TeleportDoorSearch, AI/job threads): like RedirectForPlanner, but the caller already
+	// holds the door reference (the search got it from the cell's door list), so there is no handle lookup. nullopt = vanilla
+	// (no rule, `who` is player, destination pending, door state refuses). Reads the immutable snapshot only, logs nothing.
+	std::optional<Decision> RedirectForSearch(RE::TESObjectREFR* a_door);
+
+	// 0.7b: what the player's prompt (and the map tooltip) shows for this door, or nullopt = the game's own name (no rule, the
+	// rule is for NPCs only, pending, or the door state refuses it). Quiet: runs every frame while the door is under the crosshair.
+	struct PromptName
+	{
+		std::string text;
+		bool        custom{ false };  // the rule's prompt:<text>; else the automatic name (the destination's)
+	};
+	std::optional<PromptName> PromptFor(RE::TESObjectREFR* a_door);
+
+	// 0.7b: the same as a pointer to a BSFixedString that never dies (interned; see Game.cpp), or null = the game's own name.
+	// The engine copies it at once. PromptEmpty is the empty name, which makes the door-name code fall through to 12975.
+	const RE::BSFixedString* PromptNameFor(RE::TESObjectREFR* a_door);
+	const RE::BSFixedString* PromptEmpty();
+
+	// 0.7b: checks the engine's exterior-name function (ID 20502) before the automatic name of an exterior destination uses it.
+	bool BindExteriorNameFunction();
+
 	// Whether any rule (for anyone) names this door reference.
 	bool HasRule(RE::FormID a_door);
 
@@ -120,6 +153,7 @@ namespace Game
 		std::array<float, 3> position{};
 		std::string          placement;
 		std::string          who;
+		std::optional<std::string> prompt;  // the entry's prompt:<text>, if any
 	};
 	std::optional<RuleInfo> RuleFor(RE::FormID a_door);
 
@@ -164,4 +198,27 @@ namespace Game
 	// Plain entries in ALL patch files for this door whose destination is in the same interior cell / worldspace
 	// (a_space: that form's ID) within 300 units of a_position, nearest first.
 	std::vector<PatchFile::Hit> NearbyDestinations(RE::FormID a_door, RE::FormID a_space, const RE::NiPoint3& a_position);
+}
+
+// 0.7: patch checks (spec: CHECKS_SPEC.md). The analysis itself is game-free (Checks.h); this builds its input from the running game.
+namespace Game
+{
+	// Walks every form in memory for door references with teleport data and records door -> linked door -> the linked door's cell.
+	// Main thread only (kDataLoaded, `dr reload`). Logs the count and the time.
+	void BuildDoorMap();
+
+	struct CheckReport
+	{
+		bool          found{ true };  // false: the named patch file is not known
+		Checks::Result result;
+		std::size_t   mapDoors{ 0 };       // load doors the door map knows
+		std::size_t   mapUnresolved{ 0 };  // of those: no linked door in memory
+	};
+
+	// Checks every active entry (a_patch empty), or every entry of one patch file (name without suffix) against the current rules.
+	// Builds the door map first if there is none yet.
+	CheckReport CheckPatches(const std::string& a_patch);
+
+	// kDataLoaded and after `dr reload`: rebuilds the door map, checks every active entry and logs the summary and every line.
+	CheckReport RunLoadChecks();
 }
