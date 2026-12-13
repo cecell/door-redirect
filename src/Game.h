@@ -2,6 +2,7 @@
 
 #include "Checks.h"
 #include "PatchFile.h"
+#include "PluginScan.h"
 #include "Rules.h"
 
 // The rules as they apply to this game session: loaded once the game's data is loaded, and again by `dr reload` /
@@ -289,4 +290,11 @@ namespace Game
 
 	// kDataLoaded and after `dr reload`: rebuilds the door map, checks every active entry and logs the summary and every line.
 	CheckReport RunLoadChecks();
+}
+
+// 0.11: the plugin scanner's copy of what the game knows (SCANNER_SPEC.md): load order, the active entries and their doors and cells, the 0.7 door
+// map, the 0.10 risk counts. Main thread only; the worker gets the result and never touches game data.
+namespace Game
+{
+	std::shared_ptr<PluginScan::Context> CaptureScanContext();
 }

@@ -2131,24 +2131,14 @@ namespace Game
 		return InteriorWithoutExit(Resolve<RE::TESObjectCELL>(a_destination, live));
 	}
 
-	CheckReport CheckPatches(const std::string& a_patch, bool a_risks)
+	namespace
 	{
-		CheckReport report;
-		const auto  set = Current();
-		if (!CurrentDoorMap()) {
-			BuildDoorMap();
-		}
-		const auto map = CurrentDoorMap();
-		if (!set || !map) {
-			return report;
-		}
-		report.mapDoors = map->considered;
-		report.mapUnresolved = map->unresolved;
+		// The 0.7 check input for the active entries (a_patch empty) or one patch file's entries; a_risks adds the 0.10 risk summaries.
+		Checks::Input BuildCheckInput(const RuleSet& a_set, const std::shared_ptr<const Checks::DoorMap>& a_map, const std::string& a_patch, bool a_risks)
+		{
+		const auto* set = &a_set;
+		const auto& map = a_map;
 		const bool fileMode = !a_patch.empty();
-		if (fileMode && std::ranges::none_of(set->files, [&](const ParsedFile& f) { return f.ini && EqualsNoCase(f.patch, a_patch); })) {
-			report.found = false;
-			return report;
-		}
 		const auto fileName = a_patch + std::string(PatchFile::kSuffix);
 
 		Checks::Input input;
@@ -2281,7 +2271,28 @@ namespace Game
 			}
 			input.entries.push_back(std::move(e));
 		}
-		report.result = Checks::Run(input);
+		return input;
+		}
+	}
+
+	CheckReport CheckPatches(const std::string& a_patch, bool a_risks)
+	{
+		CheckReport report;
+		const auto  set = Current();
+		if (!CurrentDoorMap()) {
+			BuildDoorMap();
+		}
+		const auto map = CurrentDoorMap();
+		if (!set || !map) {
+			return report;
+		}
+		report.mapDoors = map->considered;
+		report.mapUnresolved = map->unresolved;
+		if (!a_patch.empty() && std::ranges::none_of(set->files, [&](const ParsedFile& f) { return f.ini && EqualsNoCase(f.patch, a_patch); })) {
+			report.found = false;
+			return report;
+		}
+		report.result = Checks::Run(BuildCheckInput(*set, map, a_patch, a_risks));
 		return report;
 	}
 
@@ -2299,6 +2310,194 @@ namespace Game
 			}
 		}
 		return report;
+	}
+}
+
+// ---- 0.11: what the plugin scanner needs from the running game, copied on the main thread before its worker starts
+namespace Game
+{
+	namespace
+	{
+		std::string KeyOfForm(const RE::TESForm* a_form)
+		{
+			return PluginScan::KeyMaker::FromToken(FormToken(a_form)).value_or(std::string());
+		}
+
+		const RE::TESForm* LocationOfCell(const RE::TESObjectCELL* a_cell)
+		{
+			const auto* extra = a_cell ? a_cell->extraList.GetByType<RE::ExtraLocation>() : nullptr;
+			return extra ? extra->location : nullptr;
+		}
+
+		PluginScan::DoorState StateOfDoor(RE::TESObjectREFR* a_ref, const std::string& a_xtelKey)
+		{
+			PluginScan::DoorState state;
+			if (!a_ref) {
+				return state;
+			}
+			state.known = true;
+			state.key = KeyOfForm(a_ref);
+			state.label = FormToken(a_ref);
+			state.edid = EditorId(a_ref);
+			if (const auto* base = a_ref->GetBaseObject()) {
+				state.baseKey = KeyOfForm(base);
+				state.baseLabel = FormToken(base);
+			}
+			if (const auto* cell = a_ref->GetParentCell()) {
+				state.cellKey = KeyOfForm(cell);
+			}
+			state.disabled = a_ref->IsDisabled();
+			state.pos = { a_ref->GetPositionX(), a_ref->GetPositionY(), a_ref->GetPositionZ() };
+			state.xtelKey = a_xtelKey;
+			return state;
+		}
+	}
+
+	std::shared_ptr<PluginScan::Context> CaptureScanContext()
+	{
+		auto ctx = std::make_shared<PluginScan::Context>();
+		const auto set = Current();
+		if (!CurrentDoorMap()) {
+			BuildDoorMap();
+		}
+		const auto map = CurrentDoorMap();
+		auto*      handler = RE::TESDataHandler::GetSingleton();
+		if (handler) {
+			for (const auto* file : handler->files) {
+				if (file && file->compileIndex != 0xFF) {
+					ctx->loadOrder.push_back(Lower(file->GetFilename()));
+					if (file->IsLight()) {
+						ctx->keys.light.insert(Lower(file->GetFilename()));
+					}
+				}
+			}
+		}
+		if (!set || !map) {
+			ctx->note = "the rules or the door map were not available: the comparison with your patches was skipped";
+			return ctx;
+		}
+		ctx->map = *map;
+		ctx->check = BuildCheckInput(*set, map, {}, false);
+		ctx->check.map = nullptr;
+
+		// Door and cell keys and the names the check lines use.
+		std::unordered_map<RE::FormID, std::string> cellKeys;
+		const auto cellKey = [&](RE::FormID a_id) -> const std::string& {
+			auto it = cellKeys.find(a_id);
+			if (it == cellKeys.end()) {
+				it = cellKeys.emplace(a_id, a_id ? KeyOfForm(RE::TESForm::LookupByID(a_id)) : std::string()).first;
+			}
+			return it->second;
+		};
+		for (const auto& [id, rec] : map->doors) {
+			const auto key = KeyOfForm(RE::TESForm::LookupByID(id));
+			if (key.empty()) {
+				continue;
+			}
+			ctx->idOfKey[key] = id;
+			if (rec.cell) {
+				const auto& cell = cellKey(rec.cell);
+				if (!cell.empty()) {
+					ctx->idOfKey[cell] = rec.cell;
+					ctx->cellOfDoor[key] = cell;
+					if (rec.cellInterior) {
+						ctx->interiors.insert(cell);
+					}
+				}
+			}
+			if (rec.dest && rec.destInterior) {
+				const auto& cell = cellKey(rec.dest);
+				if (!cell.empty()) {
+					ctx->idOfKey[cell] = rec.dest;
+					ctx->interiors.insert(cell);
+				}
+			}
+		}
+
+		std::vector<std::pair<RE::FormID, const Active*>> actives;
+		for (const auto& [id, active] : set->byDoor) {
+			actives.emplace_back(id, &active);
+		}
+		std::ranges::sort(actives, [](const auto& a, const auto& b) {
+			return std::tie(a.second->rule->file, a.second->rule->index) < std::tie(b.second->rule->file, b.second->rule->index);
+		});
+		for (const auto& [doorId, active] : actives) {
+			PluginScan::EntryCtx e;
+			Checks::Entry        where;
+			where.file = active->rule->file;
+			where.ini = active->rule->ini;
+			where.line = active->rule->index;
+			e.where = Checks::Where(where);
+			auto* door = RE::TESForm::LookupByID<RE::TESObjectREFR>(doorId);
+			RE::NiPointer<RE::TESObjectREFR> partner;
+			if (door) {
+				partner = LinkedDoor(door);
+			}
+			e.counterpart = StateOfDoor(partner.get(), {});
+			e.door = StateOfDoor(door, e.counterpart.key);
+			if (!door) {
+				e.door.label = DoorToken(doorId);
+				e.door.key = PluginScan::KeyMaker::FromToken(e.door.label).value_or(std::string());
+			}
+			const auto fill = [&](const RE::TESObjectCELL* a_cell, std::string& a_key, std::string& a_label, std::string& a_loc) {
+				if (!a_cell) {
+					return;
+				}
+				a_key = KeyOfForm(a_cell);
+				a_label = Label(a_cell);
+				a_loc = KeyOfForm(LocationOfCell(a_cell));
+				ctx->names[a_cell->GetFormID()] = a_label;
+				if (a_cell->IsInteriorCell()) {
+					ctx->interiors.insert(a_key);
+				}
+			};
+			fill(door ? door->GetParentCell() : nullptr, e.originKey, e.originLabel, e.originLocKey);
+			fill(partner ? partner->GetParentCell() : nullptr, e.vanillaKey, e.vanillaLabel, e.vanillaLocKey);
+			fill(DestInterior(*active), e.redirectKey, e.redirectLabel, e.redirectLocKey);
+			ctx->names[doorId] = e.door.label;
+			if (partner) {
+				ctx->names[partner->GetFormID()] = e.counterpart.label;
+			}
+			if (active->nav) {
+				e.hasNav = true;
+				e.navLabel = active->nav->meshText;
+				e.navOwner = active->nav->owner;
+				e.navLocal = active->nav->localId;
+				e.navWinner = active->nav->winner;
+				if (!e.navOwner.empty()) {
+					e.navKey = ctx->keys.Make(e.navOwner, e.navLocal);
+				}
+			}
+			if (door && door->GetParentCell()) {
+				const auto counts = Risks::Count(Risk::Evaluate(door).findings);
+				e.knownHigh = counts.high;
+				e.knownMedium = counts.medium;
+			}
+			ctx->entries.push_back(std::move(e));
+		}
+		for (const auto& [id, rec] : ctx->map.doors) {
+			if (const auto it = ctx->names.find(rec.dest); rec.dest && it == ctx->names.end()) {
+				// only the destinations of entry doors matter for the lines; others fall back to the hex ID
+				(void)rec;
+			}
+		}
+		ctx->check.cellName = [names = &ctx->names](std::uint32_t a_id) {
+			const auto it = names->find(a_id);
+			return it != names->end() ? it->second : std::format("{:08X}", a_id);
+		};
+		ctx->check.doorName = ctx->check.cellName;
+		// the destination cells of the entries' doors, for the lines the checks write
+		for (const auto& e : ctx->check.entries) {
+			if (const auto it = ctx->map.doors.find(e.doorId); it != ctx->map.doors.end()) {
+				if (it->second.dest) {
+					ctx->names.try_emplace(it->second.dest, Label(RE::TESForm::LookupByID(it->second.dest)));
+				}
+				if (it->second.linked) {
+					ctx->names.try_emplace(it->second.linked, DoorToken(it->second.linked));
+				}
+			}
+		}
+		return ctx;
 	}
 }
 

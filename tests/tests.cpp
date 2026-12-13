@@ -8,6 +8,7 @@
 #include "GameSupport.h"
 #include "NavmeshFile.h"
 #include "PatchFile.h"
+#include "PluginScan.h"
 #include "PlannerGuard.h"
 #include "Risks.h"
 #include "Rules.h"
@@ -1619,6 +1620,227 @@ int main()
 		Check(NavmeshFile::CentroidOf(v, t, 1).status == NavmeshFile::Status::kBadTriangle && NavmeshFile::CentroidOf(v, t, 2).status == NavmeshFile::Status::kBadTriangle &&
 				  NavmeshFile::CentroidOf(v, t, 3).status == NavmeshFile::Status::kBadTriangle,
 			"navfile: CentroidOf refuses a bad vertex, a deleted triangle and a missing one");
+	}
+
+
+	// --- 0.11: the plugin scanner (type filter, form keys, merged door checks, a hand-built plugin scanned from disk, report text).
+	{
+		const auto u16 = [](std::vector<std::uint8_t>& o, std::uint32_t v) { o.push_back(static_cast<std::uint8_t>(v)); o.push_back(static_cast<std::uint8_t>(v >> 8)); };
+		const auto u32 = [&](std::vector<std::uint8_t>& o, std::uint32_t v) { u16(o, v & 0xFFFF); u16(o, v >> 16); };
+		const auto f32 = [&](std::vector<std::uint8_t>& o, float f) { std::uint32_t v; std::memcpy(&v, &f, 4); u32(o, v); };
+		const auto text = [](std::vector<std::uint8_t>& o, std::string_view s) { o.insert(o.end(), s.begin(), s.end()); };
+		const auto sub = [&](std::vector<std::uint8_t>& o, std::string_view sig, const std::vector<std::uint8_t>& data) { text(o, sig); u16(o, static_cast<std::uint32_t>(data.size())); o.insert(o.end(), data.begin(), data.end()); };
+		const auto record = [&](std::vector<std::uint8_t>& o, std::string_view type, std::uint32_t flags, std::uint32_t id, const std::vector<std::uint8_t>& body) {
+			text(o, type); u32(o, static_cast<std::uint32_t>(body.size())); u32(o, flags); u32(o, id); u32(o, 0); u16(o, 44); u16(o, 0); o.insert(o.end(), body.begin(), body.end());
+		};
+		const auto group = [&](std::vector<std::uint8_t>& o, std::string_view label4, std::uint32_t labelValue, std::uint32_t type, const std::vector<std::uint8_t>& body) {
+			text(o, "GRUP"); u32(o, static_cast<std::uint32_t>(24 + body.size()));
+			if (!label4.empty()) { text(o, label4); } else { u32(o, labelValue); }
+			u32(o, type); u32(o, 0); u32(o, 0); o.insert(o.end(), body.begin(), body.end());
+		};
+		const auto formSub = [&](std::string_view sig, std::uint32_t id) { std::vector<std::uint8_t> o, d; u32(d, id); sub(o, sig, d); return o; };
+		const auto cat = [](std::vector<std::uint8_t> a, const std::vector<std::uint8_t>& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
+		const auto pos3 = [&](float x, float y, float z) { std::vector<std::uint8_t> d; f32(d, x); f32(d, y); f32(d, z); f32(d, 0); f32(d, 0); f32(d, 0); std::vector<std::uint8_t> o; sub(o, "DATA", d); return o; };
+		const auto xtel = [&](std::uint32_t door) { std::vector<std::uint8_t> d, o; u32(d, door); for (int i = 0; i < 6; ++i) f32(d, 0); u32(d, 0); sub(o, "XTEL", d); return o; };
+		const auto edid = [&](std::string_view s) { std::vector<std::uint8_t> d, o; text(d, s); d.push_back(0); sub(o, "EDID", d); return o; };
+
+		std::vector<std::uint8_t> file;
+		{
+			std::vector<std::uint8_t> header, hedr, mast, data;
+			f32(hedr, 1.7f); u32(hedr, 3); u32(hedr, 0x801);
+			sub(header, "HEDR", hedr);
+			text(mast, "Skyrim.esm"); mast.push_back(0);
+			sub(header, "MAST", mast);
+			u32(data, 0); u32(data, 0);
+			sub(header, "DATA", data);
+			record(file, "TES4", 0, 0, header);
+		}
+		// CELL group: the plugin's own interior cell 0x01000900 and, in a cell-children group, an override of Skyrim.esm's door 0x16072 (disabled,
+		// moved, another base, no XTEL) in cell 0x1605E, plus its own load door 0x01000801 with a scripted trigger 0x01000802 next to it.
+		std::vector<std::uint8_t> cellBody, own, vanilla;
+		{
+			std::vector<std::uint8_t> d, o;
+			u16(d, 1); sub(o, "DATA", d);
+			record(cellBody, "CELL", 0, 0x01000900, cat(edid("TestRoom"), o));
+		}
+		{
+			std::vector<std::uint8_t> nameSub = formSub("NAME", 0x00000A1C), prim, vmad, vm;
+			record(vanilla, "REFR", 0x800, 0x00016072, cat(nameSub, pos3(500, 0, 0)));
+			std::vector<std::uint8_t> door = cat(cat(formSub("NAME", 0x00000A1B), pos3(10, 10, 0)), xtel(0x0001A6F4));
+			record(own, "REFR", 0, 0x01000801, door);
+			std::vector<std::uint8_t> d;
+			for (int i = 0; i < 8; ++i) f32(d, 1.0f);
+			sub(prim, "XPRM", d);
+			u16(vm, 5); u16(vm, 2); u16(vm, 1); u16(vm, 9); text(vm, "TrigTest1"); vm.push_back(0); u16(vm, 0);
+			sub(vmad, "VMAD", vm);
+			record(own, "REFR", 0, 0x01000802, cat(cat(cat(formSub("NAME", 0x00000A1D), pos3(100, 10, 0)), prim), vmad));
+		}
+		std::vector<std::uint8_t> cellGroupBody = cellBody;
+		group(cellGroupBody, "", 0x0001605E, 6, vanilla);
+		group(cellGroupBody, "", 0x01000900, 6, own);
+		group(file, "CELL", 0, 0, cellGroupBody);
+		// QUST group: alias 1 "Door" is forced to the plugin's own door.
+		{
+			std::vector<std::uint8_t> q, alst, alid, ed;
+			u32(alst, 1); sub(q, "ALST", alst);
+			text(alid, "Door"); alid.push_back(0); sub(q, "ALID", alid);
+			q = cat(edid("TestQuest"), q);
+			q = cat(q, formSub("ALFR", 0x01000801));
+			sub(q, "ALED", {});
+			std::vector<std::uint8_t> body;
+			record(body, "QUST", 0, 0x01000850, q);
+			group(file, "QUST", 0, 0, body);
+		}
+
+		// The type filter reads the top-level group labels.
+		const auto labels = PluginScan::TopLevelGroups(file.data(), file.size());
+		Check(labels.size() == 2 && labels[0] == "CELL" && labels[1] == "QUST", "scan: the top-level group labels of a hand-built plugin");
+		Check(PluginScan::Relevant(labels).size() == 2, "scan: CELL and QUST are relevant");
+		const std::vector<std::string> irrelevant{ "NPC_", "DIAL", "ARMO", "CELL", "CELL", "NAVI" };
+		const auto kept = PluginScan::Relevant(irrelevant);
+		Check(kept.size() == 2 && kept[0] == "CELL" && kept[1] == "NAVI", "scan: NPC_, DIAL and ARMO are not relevant; a type is listed once");
+		Check(PluginScan::Relevant(std::vector<std::string>{ "DIAL", "NPC_", "WEAP", "INFO" }).empty(), "scan: a plugin of only dialogue, NPCs and items has nothing relevant");
+		for (const std::string_view type : { "CELL", "WRLD", "QUST", "SCEN", "PACK", "SMQN", "SMBN", "SMEN", "FACT", "DOOR", "ACTI", "LCTN", "NAVI" }) {
+			Check(!PluginScan::Relevant(std::vector<std::string>{ std::string(type) }).empty(), std::format("scan: {} is a relevant type", type));
+		}
+		Check(PluginScan::TopLevelGroups(file.data(), 20).empty() && PluginScan::TopLevelGroups(reinterpret_cast<const std::uint8_t*>("notaplugin_notaplugin_notaplugin"), 32).empty(), "scan: no groups in a truncated or foreign file");
+		std::string groupError;
+		Check(PluginScan::TopLevelGroups(std::filesystem::path("C:/definitely/not/here/Nothing.esp"), &groupError).empty() && !groupError.empty(), "scan: a missing file gives no groups and an error");
+
+		// Form keys.
+		PluginScan::KeyMaker keys;
+		keys.light.insert("light.esp");
+		Check(keys.FromSkqe("Skyrim.esm:016072") == "skyrim.esm:16072", "keys: skqe's Owner:ID, lower-case owner, no padding");
+		Check(PluginScan::KeyMaker::FromToken("0x16072~Skyrim.esm") == "skyrim.esm:16072", "keys: a runtime token gives the same key as skqe's text");
+		Check(keys.FromSkqe("Light.esp:123801") == "light.esp:801" && keys.FromSkqe("cc.esl:000801") == "cc.esl:801", "keys: ESL IDs keep their low 12 bits, by flag or by extension");
+		Check(!keys.FromSkqe("None") && !keys.FromSkqe("12:34") && !keys.FromSkqe("Skyrim.esm:12345678901") && !keys.FromSkqe("notaplugin:0001"), "keys: things that are not form keys are refused");
+		Check(!PluginScan::KeyMaker::FromToken("edid:Foo~Skyrim.esm") && !PluginScan::KeyMaker::FromToken("0x1~") && !PluginScan::KeyMaker::FromToken("16072~Skyrim.esm"), "keys: other tokens are refused");
+		const auto split = PluginScan::SplitKey("skyrim.esm:16072");
+		Check(split && split->first == "skyrim.esm" && split->second == 0x16072, "keys: SplitKey");
+
+// The 0.7 checks with a plugin's door changes: deleting the only other way into an interior orphans it.
+		{
+			PluginScan::Context ctx;
+			const auto add = [&](std::uint32_t id, std::uint32_t cell, bool interior, std::uint32_t linked, std::uint32_t dest, bool destInterior) {
+				Checks::DoorRec r; r.id = id; r.cell = cell; r.cellInterior = interior; r.linked = linked; r.dest = dest; r.destInterior = destInterior; r.mutual = true;
+				ctx.map.doors[id] = r;
+			};
+			add(1, 10, false, 2, 20, true);   // A: outside, leads into 20
+			add(2, 20, true, 1, 10, false);   // B: inside 20, leads out
+			add(3, 30, false, 4, 20, true);   // C: elsewhere, leads into 20
+			add(4, 20, true, 3, 30, false);   // D: inside 20, leads out to 30
+			ctx.map.Index();
+			ctx.idOfKey = { { "a.esp:1", 1 }, { "a.esp:2", 2 }, { "a.esp:3", 3 }, { "a.esp:4", 4 }, { "a.esp:c10", 10 }, { "a.esp:c20", 20 }, { "a.esp:c30", 30 } };
+			ctx.cellOfDoor = { { "a.esp:1", "a.esp:c10" }, { "a.esp:2", "a.esp:c20" }, { "a.esp:3", "a.esp:c30" }, { "a.esp:4", "a.esp:c20" } };
+			Checks::Entry e;
+			e.file = "x_DOOR.ini"; e.line = 3; e.doorToken = "0x1~A.esp"; e.doorId = 1; e.destInterior = 50; e.destName = "Elsewhere"; e.destDoors = 1;
+			ctx.check.entries.push_back(e);
+			ctx.check.redirects[1] = { 1, Rules::Who::kAll, 50 };
+			Checks::Input input = ctx.check;
+			input.map = &ctx.map;
+			Check(Checks::Run(input).problems == 0, "scanmerge: with C leading into the interior too, the entry on A orphans nothing");
+			const auto none = PluginScan::NewCheckLines(ctx, {});
+			Check(none.empty(), "scanmerge: no edits, no new lines");
+			const auto lines = PluginScan::NewCheckLines(ctx, { { "a.esp:3", true, {}, false, {} } });
+			Check(lines.size() == 1 && lines[0].starts_with("DR: x_DOOR.ini line 3:") && lines[0].find("last way into") != std::string::npos, "scanmerge: deleting C makes A's entry the last way into the interior: a new problem line");
+			const auto disabled = PluginScan::NewCheckLines(ctx, { { "a.esp:3", true, {}, false, {} }, { "a.esp:3", false, "a.esp:c30", false, "a.esp:4" } });
+			Check(disabled.empty(), "scanmerge: a door removed and put back leaves the lines as they were");
+			const auto added = PluginScan::NewCheckLines(ctx, { { "a.esp:3", true, {}, false, {} }, { "new.esp:800", false, "a.esp:c30", false, "a.esp:4" } });
+			Check(added.empty(), "scanmerge: a new door that leads into the interior replaces the way that was deleted");
+		}
+
+// A hand-built plugin scanned from disk, against one entry for Skyrim.esm's door 0x16072.
+		{
+			const auto dir = std::filesystem::temp_directory_path() / "door_redirect_scan_test";
+			std::filesystem::create_directories(dir);
+			const auto path = dir / "T.esp";
+			{
+				std::ofstream out(path, std::ios::binary | std::ios::trunc);
+				out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+			}
+			PluginScan::Context ctx;
+			PluginScan::EntryCtx e;
+			e.where = "x_DOOR.ini line 3";
+			e.door.known = true; e.door.key = "skyrim.esm:16072"; e.door.label = "0x16072~Skyrim.esm"; e.door.baseKey = "skyrim.esm:A1B"; e.door.cellKey = "skyrim.esm:1605E";
+			e.door.pos = { 0, 0, 0 }; e.door.xtelKey = "skyrim.esm:1A6F4";
+			e.originKey = "skyrim.esm:1605E"; e.originLabel = "WhiterunBanneredMare";
+			ctx.entries.push_back(e);
+			const auto result = PluginScan::ScanPlugin(path, false, ctx, nullptr);
+			Check(result.status == PluginScan::Status::kScanned && result.groups.size() == 2, "scanfile: the hand-built plugin is scanned (CELL and QUST groups)");
+			const auto has = [&](std::string_view rule) {
+				return !result.entries.empty() && std::ranges::any_of(result.entries[0].issues, [&](const PluginScan::Issue& i) { return i.rule == rule; });
+			};
+			Check(has("door-disabled") && has("door-moved") && has("base-changed") && has("xtel-removed"), "scanfile: the entry's door is found disabled, moved, with another base and no teleport data");
+			Check(result.entries.size() == 1 && result.entries[0].issues[0].severity == Risks::Severity::kHigh, "scanfile: high issues come first");
+			Check(result.doorCount == 1 && result.doors.size() == 1, "scanfile: one load door of its own, with findings");
+			const auto hasFinding = [&](std::string_view rule) {
+				return !result.doors.empty() && std::ranges::any_of(result.doors[0].findings, [&](const Risks::Finding& f) { return f.rule == rule; });
+			};
+			Check(hasFinding("alias-forced") && hasFinding("trigger-near"), "scanfile: the door's own quest alias (high) and the scripted trigger next to it (medium) are found");
+			Check(!result.doors.empty() && result.doors[0].label == "T.esp door 0x00000801" && result.doors[0].findings.front().severity == Risks::Severity::kHigh && result.doors[0].findings.front().text.find("TestQuest") != std::string::npos,
+				"scanfile: a door is named like the DR-RISK comments name forms, and the worst finding is first");
+			bool trigger = false;
+			if (!result.doors.empty()) {
+				for (const auto& f : result.doors[0].findings) {
+					trigger = trigger || (f.rule == "trigger-near" && f.text.find("TrigTest1") != std::string::npos && f.text.find("90 units") != std::string::npos);
+				}
+			}
+			Check(trigger, "scanfile: the trigger's script and its distance (90 units) are in the finding");
+			const auto report = PluginScan::FormatPlugin(result, false);
+			Check(report.find("T.esp (not loaded)") != std::string::npos && report.find("-- 1. Against your patches") != std::string::npos && report.find("-- 2. Load doors") != std::string::npos &&
+					  report.find("high alias-forced:") != std::string::npos && report.find("high xtel-removed:") != std::string::npos,
+				"scanfile: the report names the plugin, both sections and the findings with severity and rule");
+			Check(result.doorsAtLeast(Risks::Severity::kHigh) == 1 && result.patchHigh() == 3 && result.Score() > 0, "scanfile: counts for the summary");
+			const auto cancelled = std::atomic<bool>(true);
+			const auto stopped = PluginScan::ScanPlugin(path, false, ctx, &cancelled);
+			Check(stopped.status == PluginScan::Status::kScanned || stopped.status == PluginScan::Status::kCancelled, "scanfile: a cancel flag is honoured or the plugin was too small to see it");
+			// A plugin with nothing relevant is skipped without being opened.
+			std::vector<std::uint8_t> boring;
+			{
+				std::vector<std::uint8_t> header, hedr;
+				f32(hedr, 1.7f); u32(hedr, 0); u32(hedr, 0x800);
+				sub(header, "HEDR", hedr);
+				record(boring, "TES4", 0, 0, header);
+				std::vector<std::uint8_t> body;
+				group(boring, "NPC_", 0, 0, body);
+			}
+			const auto boringPath = dir / "Boring.esp";
+			{
+				std::ofstream out(boringPath, std::ios::binary | std::ios::trunc);
+				out.write(reinterpret_cast<const char*>(boring.data()), static_cast<std::streamsize>(boring.size()));
+			}
+			const auto skipped = PluginScan::ScanPlugin(boringPath, true, ctx, nullptr);
+			Check(skipped.status == PluginScan::Status::kSkipped && skipped.note.find("nothing relevant (no CELL/WRLD/QUST/... records)") == 0, "scanfile: a plugin without relevant records is skipped, with the wording the report uses");
+			const auto missing = PluginScan::ScanPlugin(dir / "Missing.esp", true, ctx, nullptr);
+			Check(missing.status == PluginScan::Status::kError && !missing.note.empty(), "scanfile: a missing file is an error line, not an exception");
+
+// The summary: worst first, skipped and errors listed.
+			const auto summary = PluginScan::FormatSummary({ skipped, result, missing }, 12.0);
+			Check(summary.find("T.esp: 4 issue(s) against your patches (3 high); load doors: 1 high, 0 medium (of 1)") != std::string::npos && summary.find("skipped Boring.esp: nothing relevant") != std::string::npos && summary.find("ERROR Missing.esp") != std::string::npos &&
+					  summary.find("Scanned 1, skipped 1, errors 1") != std::string::npos,
+				"scansummary: per plugin counts, skipped plugins and errors");
+PluginScan::JobRequest request;
+			request.items.push_back({ path, "T.esp", false, false });
+			request.items.push_back({ boringPath, "Boring.esp", false, false });
+			request.items.push_back({ dir / "Skyrim.esm", "Skyrim.esm", true, true });
+			request.what = "all";
+			request.version = "0.11.0";
+			request.reportDir = dir / "Reports";
+			request.context = std::make_shared<PluginScan::Context>(ctx);
+			std::string      doneText;
+			std::filesystem::path donePath;
+			request.done = [&](const std::string& a_text, const std::filesystem::path& a_path) { doneText = a_text; donePath = a_path; };
+PluginScan::RunJob(request, std::atomic<bool>(false));
+			std::ifstream  in(donePath, std::ios::binary);
+			const std::string written((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			Check(!donePath.empty() && written.starts_with("DoorRedirect 0.11.0 plugin scan") && written.find("==== T.esp (not loaded) ====") != std::string::npos &&
+					  doneText.find("skipped Skyrim.esm: base game master") != std::string::npos && donePath.filename().string().starts_with("scan-all-") && donePath.extension() == ".txt",
+				"scanjob: one report file with the summary first, a base master skipped, the name scan-all-<time>.txt");
+{ std::error_code ec; std::filesystem::remove_all(dir, ec); }
+		}
+		std::tm when{};
+		when.tm_year = 126; when.tm_mon = 11; when.tm_mday = 13; when.tm_hour = 9; when.tm_min = 5; when.tm_sec = 7;
+		Check(PluginScan::ReportName("My Mod.esp", when) == "scan-My_Mod.esp-20261213-090507.txt" && PluginScan::ReportName("all", when) == "scan-all-20261213-090507.txt", "scanreport: file names are scan-<plugin or all>-<yyyyMMdd-HHmmss>.txt, spaces made safe");
 	}
 
 	std::cout << std::format("{} checks, {} failed\n", g_checks, g_failures);

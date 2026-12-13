@@ -5,6 +5,7 @@
 #include "PatchFile.h"
 #include "Placement.h"
 #include "Risk.h"
+#include "Scanner.h"
 #include "Session.h"
 
 #include <shellapi.h>
@@ -541,7 +542,10 @@ namespace Console
 					Print("DR: Running this command again will cancel patch creation.");
 				}
 			} else {
-				Print("DR: Nothing to cancel.");
+				Print(Scanner::Running() ? "DR: Nothing to cancel here." : "DR: Nothing to cancel.");
+			}
+			if (Scanner::Running()) {
+				Print("DR: A plugin scan is running: 'dr cancel-scan' stops it.");
 			}
 		}
 
@@ -1409,6 +1413,114 @@ namespace Console
 			Print(text);
 		}
 
+		// ---- 0.11 plugin scanner (SCANNER_SPEC.md); none of these is an editing command
+
+		// "<filter words> [<page>|next|prev]" -> filter, page argument
+		std::pair<std::string, std::string> SplitPluginArgs(std::string_view a_tail)
+		{
+			a_tail = Trim(a_tail);
+			const auto space = a_tail.find_last_of(" \t");
+			const auto last = space == std::string_view::npos ? a_tail : a_tail.substr(space + 1);
+			const bool page = EqualsNoCase(last, "next") || EqualsNoCase(last, "prev") ||
+			                  (!last.empty() && last.size() <= 6 && std::ranges::all_of(last, [](char c) { return c >= '0' && c <= '9'; }));
+			if (!page) {
+				return { std::string(a_tail), {} };
+			}
+			return { std::string(space == std::string_view::npos ? std::string_view{} : Trim(a_tail.substr(0, space))), std::string(last) };
+		}
+
+		void ListPlugins(std::string_view a_tail)
+		{
+			auto&      s = Session::Get();
+			const auto [filter, pageArgument] = SplitPluginArgs(a_tail);
+			std::vector<std::string> names;
+			std::vector<bool>        loaded;
+			for (const auto& file : Scanner::ListData()) {
+				if (filter.empty() || std::ranges::search(file.name, filter, [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); }).begin() != file.name.end()) {
+					names.push_back(file.name);
+					loaded.push_back(file.loaded);
+				}
+			}
+			if (names.empty()) {
+				s.pluginsListed.clear();
+				s.pluginsPage = 0;
+				Print(filter.empty() ? "DR: No plugin files in Data." : std::format("DR: No plugin file in Data has '{}' in its name.", filter));
+				return;
+			}
+			const bool same = filter == s.pluginsFilter;
+			const int  pages = PatchFile::MakePage(names, 1).pages;
+			const auto want = PatchFile::ResolvePage(pageArgument, same ? s.pluginsPage : 1, pages);
+			if (!want) {
+				Print(std::format("DR: '{}' is not a page. Use 'dr list-plugins [<filter>] [<page>|next|prev]'.", pageArgument));
+				return;
+			}
+			const auto page = PatchFile::MakePage(names, *want);
+			s.pluginsListed = names;
+			s.pluginsPage = page.page;
+			s.pluginsFilter = filter;
+			std::string text = "DR: Run 'dr scan-plugin --<line-number>--' to check a plugin against your patches and rate its load doors; 'dr scan-plugins' scans them all";
+			for (std::size_t i = 0; i < page.names.size(); ++i) {
+				const auto index = static_cast<std::size_t>(page.firstNumber - 1) + i;
+				text += std::format("\n{}. {}        [{}]", page.firstNumber + static_cast<int>(i), page.names[i], loaded[index] ? "loaded" : "not loaded");
+			}
+			text += std::format("\nPage {} of {}. 'dr list-plugins [<filter>] next|prev|<page>'", page.page, page.pages);
+			Print(text);
+		}
+
+		void ScanPlugin(std::string_view a_tail)
+		{
+			a_tail = Trim(a_tail);
+			if (a_tail.empty()) {
+				Print("DR: Which plugin? Use 'dr scan-plugin <file>' or 'dr scan-plugin --<n>--' (a line of 'dr list-plugins').");
+				return;
+			}
+			std::string file(a_tail);
+			if (const auto number = PatchFile::ParseListNumber(a_tail)) {
+				const auto& listed = Session::Get().pluginsListed;
+				if (*number < 1 || static_cast<std::size_t>(*number) > listed.size()) {
+					Print(std::format("DR: No plugin number {}. Run 'dr list-plugins' to list the plugin files.", *number));
+					return;
+				}
+				file = listed[static_cast<std::size_t>(*number - 1)];
+			}
+			Print(Scanner::StartOne(file));
+		}
+
+		void ScanPlugins(std::string_view a_tail)
+		{
+			a_tail = Trim(a_tail);
+			Scanner::Which which = Scanner::Which::kAll;
+			if (EqualsNoCase(a_tail, "unloaded")) {
+				which = Scanner::Which::kUnloaded;
+			} else if (EqualsNoCase(a_tail, "loaded")) {
+				which = Scanner::Which::kLoaded;
+			} else if (!a_tail.empty() && !EqualsNoCase(a_tail, "all")) {
+				Print(std::format("DR: Unknown option '{}'. Use 'dr scan-plugins [all|unloaded|loaded]'.", a_tail));
+				return;
+			}
+			Print(Scanner::StartAll(which));
+		}
+
+		void OpenReport(std::string_view)
+		{
+			const auto path = Scanner::LastReport();
+			if (path.empty()) {
+				Print("DR: No plugin scan report yet this session. Run 'dr scan-plugin <file>' or 'dr scan-plugins' first (reports are in Data\\DoorRedirect\\Reports).");
+				return;
+			}
+			const auto result = reinterpret_cast<std::intptr_t>(ShellExecuteW(nullptr, L"open", path.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+			if (result <= 32) {
+				Print(std::format("DR: Could not open '{}' (Windows error {}).", path.string(), result));
+				return;
+			}
+			Print(std::format("DR: Opened '{}' in your default editor.", path.filename().string()));
+		}
+
+		void CancelScan(std::string_view)
+		{
+			Print(Scanner::Cancel());
+		}
+
 		struct HelpLine
 		{
 			bool             editing;  // listed only while editing is turned on
@@ -1449,6 +1561,11 @@ namespace Console
 			HelpLine{ true, "dr refresh-risks [<file>] [--<N>--]   write the '; DR-RISK' comments above the entries again from today's rules (default: the open patch; all its entries, or entry N)" },
 			HelpLine{ true, "dr enable-editing                    turn editing on until you quit the game (DoorRedirect.ini is not changed)" },
 			HelpLine{ true, "dr disable-editing                   turn that off again (only if DoorRedirect.ini says bEnableEditing = 0)" },
+			HelpLine{ false, "dr list-plugins [<filter>] [<page>|next|prev]   list the plugin files in Data (loaded or not), numbered; <filter> = part of a name" },
+			HelpLine{ false, "dr scan-plugin <file> | --<n>--      check one plugin (loaded or not) against your patches and rate the load doors it adds or changes; writes a report" },
+			HelpLine{ false, "dr scan-plugins [all|unloaded|loaded]   scan every plugin in Data (the five base game masters are skipped); one report, worst first" },
+			HelpLine{ false, "dr open-report                       open the last scan report in your default editor" },
+			HelpLine{ false, "dr cancel-scan                       stop a running plugin scan" },
 			HelpLine{ false, "dr status                            show patch file, door, destination, who, capture armed" },
 			HelpLine{ false, "dr help                              this list" },
 		};
@@ -1499,6 +1616,11 @@ namespace Console
 			Command{ { "whereami", "where" }, WhereAmI },
 			Command{ { "open-file" }, OpenFile, true },
 			Command{ { "cancel" }, Cancel },  // a waiting capture can always be canceled; ending a patch is editing (checked inside)
+			Command{ { "list-plugins" }, ListPlugins },
+			Command{ { "scan-plugin" }, ScanPlugin },
+			Command{ { "scan-plugins" }, ScanPlugins },
+			Command{ { "open-report" }, OpenReport },
+			Command{ { "cancel-scan" }, CancelScan },
 			Command{ { "reload" }, Reload },
 		Command{ { "check" }, CheckPatches },
 		Command{ { "refresh-risks" }, RefreshRisks, true },

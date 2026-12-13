@@ -240,6 +240,11 @@ the game (loading a save keeps it). To build a patch entry:
 |---|---|
 | `dr patch <name>` / `dr patch --<n>--` | Choose (or start) the patch file `<name>_DOOR.ini`. `--<n>--` is line n of the last `dr list-patches`. Every command that takes a patch name drops a trailing `_DOOR` or `_DOOR.ini` (any case), so the suffix is never doubled. |
 | `dr list-patches [<page>\|next\|prev]` | List the patch files, 20 per page, numbered, each followed by its number of entries, for example `2. MyPatch        (3 entries)`. |
+| `dr list-plugins [<filter>] [<page>\|next\|prev]` | (0.11) List the plugin files (.esp, .esm, .esl) in `Data`, 20 per page, numbered, each marked `[loaded]` or `[not loaded]`; `<filter>` is part of a name. |
+| `dr scan-plugin <file>` / `dr scan-plugin --<n>--` | (0.11) Check one plugin of `Data`, loaded or not, against your patches and rate the load doors it adds or changes (see "Scanning plugins" below). Writes a report. Not an editing command. |
+| `dr scan-plugins [all\|unloaded\|loaded]` | (0.11) Scan every plugin in `Data` (default all; the five base game masters are skipped). One report, worst plugin first. |
+| `dr open-report` | (0.11) Open the last scan report in your default editor. |
+| `dr cancel-scan` | (0.11) Stop a running scan (it stops after the plugin it is reading). `dr cancel` mentions it while a scan runs. |
 | `dr list-entries [<file>] [<page>\|next\|prev]` (alias `entries`) | (0.6) List the entries of a patch file, numbered in file order, ON or OFF (see "Entries" below). |
 | `dr toggle [<file>] --<N>--` (aliases `entry-toggle`; `dr entry-on`, `dr entry-off`) | (0.6) Switch entry N of a file on or off (see "Entries" below). |
 | `dr door-info [<door>]` (alias `door`) | (0.6) Everything known about a door (see "Door info" below). |
@@ -364,7 +369,7 @@ Editor IDs are empty when the game doesn't know them (exterior cells have none).
 With 0 these commands answer `DR: Editing is turned off. Set bEnableEditing = 1 in Data\SKSE\Plugins\DoorRedirect.ini, then run 'dr reload'.`:
 patch, add-door, set-destination, write-patch (and aliases), deregister-door, dereg-destination, toggle / entry-on /
 entry-off, open-file, tp-to-door, tp-to-dest, and `dr cancel` when it would end a patch (a waiting door capture can
-always be canceled). help, status, list-patches, list-entries, conflicts, door-info, tp-door-dest, whereami, navm-check,
+always be canceled). help, status, list-patches, list-plugins, scan-plugin(s), open-report, cancel-scan, list-entries, conflicts, door-info, tp-door-dest, whereami, navm-check,
 print-door, print-dest, reload and replan always work. `dr help` lists the editing commands only while editing is on,
 plus a line saying how to turn it on. The shipped `config\DoorRedirect.ini` has `bEnableEditing = 1` for development;
 release packages ship it as 0.
@@ -401,6 +406,32 @@ and that has teleport data, its linked door and that door's cell. Only reference
 references, and the cells that are loaded), so a way into an interior from a cell that isn't loaded is not counted;
 the log line `Door map: ...` and the console line say how many doors were seen and how many had no linked door in memory. A
 destination cell that is not loaded and has no known door is not reported as "no door out" (it can't be told).
+
+### Scanning plugins (0.11)
+
+`dr scan-plugin <file>` takes a plugin file of `Data` (loaded or not) and says what it would do to your patches and to the load doors of the game. `dr scan-plugins`
+does that for every plugin of `Data`. The scan runs on a worker thread (the game keeps running); the console shows a progress line every few seconds and a summary at
+the end. The data it needs from the running game (load order, your active entries and their doors and cells, the 0.7 door map, today's risk counts) is copied before the
+worker starts, and plugin files are read with skqe (read only). Nothing is changed.
+
+A plugin is read only if it has at least one of the record types CELL, WRLD, QUST, SCEN, PACK, SMQN, SMBN, SMEN, FACT, DOOR, ACTI, LCTN or NAVI (the top-level groups are
+checked first). Others are listed in the summary as `nothing relevant (no CELL/WRLD/QUST/... records)`. DIAL/INFO and NPC_ are deliberately not read.
+
+The report is `Data\DoorRedirect\Reports\scan-<plugin or all>-<yyyyMMdd-HHmmss>.txt`; `dr open-report` opens the last one. It has, per plugin:
+
+1. **Against your patches** (a plugin that is not loaded is compared as if it were added at the end of the load order; a loaded one "as loaded"). For each active entry:
+   the door or its counterpart deleted, initially disabled, moved, with another base object, with its teleport data removed or relinked; load doors added to or removed from
+   the entry's origin cell, its vanilla destination or its redirect destination (the 0.7 checks, orphan and no-way-out, are run again with those changes merged into the door
+   map, and only new lines are reported); the Door-Navmesh navmesh overridden by the plugin; references the plugin adds or changes near the doors (triggers with scripts, scripted
+   references, references that link to a door); quests with an alias forced to a door, quest scripts holding a door, quests, scenes and story-manager Change Location nodes that
+   watch the cells and locations involved, packages that name a door; scripts the plugin gives the doors' base objects.
+2. **Its own load doors** (reference with teleport data, added or overridden), rated by the twelve 0.10 rules with the same names and severities, on the plugin's own
+   data, worded like the `; DR-RISK` comments (`<plugin> <kind> 0x%08X <editor id>`).
+3. **Summary**: per plugin the issues against your patches (and how many are high) and the doors rated high or medium, worst first; skipped plugins; errors.
+
+What the scan cannot see: it reads no script code, so a script on a door is rated medium (events unknown), not high; it doesn't know quest progress in your save; it does not use
+the winning version of data in other plugins of the load order (an override in plugin B of something plugin A defines is invisible to a scan of A); ACHR and dialogue are not read;
+the 0.10 live rules are not filled from files for cells that aren't loaded (the vanilla catalogue stays).
 
 ### Risky doors (0.10)
 

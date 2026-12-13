@@ -93,6 +93,9 @@ namespace Session
 		std::optional<TooHigh>  tooHigh;
 		std::vector<std::string> listed;  // the last `dr list-patches`, all pages, for `dr patch --n--`
 		int                     listPage{ 0 };
+		std::vector<std::string> pluginsListed;  // 0.11 the last `dr list-plugins` (filtered, all pages), for `dr scan-plugin --n--`
+		int                     pluginsPage{ 0 };
+		std::string             pluginsFilter;
 		std::string             entriesFile;  // the patch the last `dr list-entries` listed (the default file of `dr toggle --5--`)
 		int                     entriesPage{ 0 };
 		std::optional<LastDoor> lastDoor;
