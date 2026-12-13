@@ -278,8 +278,14 @@ namespace Game
 	};
 
 	// Checks every active entry (a_patch empty), or every entry of one patch file (name without suffix) against the current rules.
-	// Builds the door map first if there is none yet.
-	CheckReport CheckPatches(const std::string& a_patch);
+	// Builds the door map first if there is none yet. a_risks (0.10, `dr check`): also sums up each entry's door risks (Risk.h) and
+	// compares them with the `; DR-RISK` comments above the entry; the load-time check leaves that out (the doors aren't loaded then).
+	CheckReport CheckPatches(const std::string& a_patch, bool a_risks = false);
+
+	// 0.10: the interior cell's label (editor ID, else token) if no load door is known to lead out of it (the door map, and the cell's own
+	// references when it is loaded); nullopt = it has a way out, or that can't be told. For the "no way out" risk line of a new destination.
+	std::optional<std::string> InteriorWithoutExit(RE::TESObjectCELL* a_cell);
+	std::optional<std::string> InteriorWithoutExit(const Rules::FormRef& a_destination);
 
 	// kDataLoaded and after `dr reload`: rebuilds the door map, checks every active entry and logs the summary and every line.
 	CheckReport RunLoadChecks();

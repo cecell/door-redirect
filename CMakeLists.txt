@@ -70,6 +70,7 @@ set(CORE_SOURCES
 	src/PatchFile.cpp
 	src/Checks.cpp
 	src/Facing.cpp
+	src/Risks.cpp
 )
 
 add_commonlibsse_plugin(${PROJECT_NAME}
@@ -81,6 +82,7 @@ add_commonlibsse_plugin(${PROJECT_NAME}
 		src/Placement.cpp
 		src/Session.cpp
 		src/Console.cpp
+		src/Risk.cpp
 		src/ConsoleHook.cpp
 		src/NavmeshFile.cpp
 		${CORE_SOURCES}

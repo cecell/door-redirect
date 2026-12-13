@@ -246,6 +246,7 @@ the game (loading a save keeps it). To build a patch entry:
 | `dr tp-door-dest [<door>] [force]` (alias `tp-arrival`) | (0.6) Go to where a door drops the player, check the spot and go back if it is unsafe (see below). |
 | `dr whereami` (alias `where`) | (0.6) Worldspace, cell, position, angles, navmesh triangle (0.8: and the plugin that won that navmesh) and the game's date and time. |
 | `dr check [<file>]` | (0.7) Check the active entries, or every entry of one patch file (`<file>` = name or `--<n>--`), for problems (see "Patch checks" below). Not an editing command. |
+| `dr refresh-risks [<file>] [--<N>--]` | (0.10, editing) Write the `; DR-RISK` comment lines above the entries of a patch file (default: the open patch; all entries, or entry N) again from today's rules (see "Risky doors" below). |
 | `dr set-prompt [<text>]` | (0.7b, editing) The door prompt text of the entry being built: `DR: Prompt for this entry: "<text>".` With no text it goes back to automatic (`DR: Prompt for this entry: automatic (the destination's name).`). `dr write-patch` writes it as `prompt:<text>` and loads the entry (nothing is written for automatic), then resets it to automatic; `dr status` and `dr print-dest` show it. Text containing `|` (or a control character, or longer than 120 characters) is refused. A pair of double quotes around the whole text is dropped. |
 | `dr set-who all\|player\|npcs` | (0.7, editing) Who the entry being built applies to. `dr write-patch` writes it as `who:<value>` (nothing for `all`) and then resets it to `all`; `dr status` and `dr print-dest` show it. |
 | `dr enable-editing` / `dr disable-editing` | (0.7) Turn editing on until you quit the game without touching `DoorRedirect.ini`, and off again (see "Editing switch"). Listed in `dr help` only while editing is on. |
@@ -261,7 +262,7 @@ the game (loading a save keeps it). To build a patch entry:
 | `dr print-dest` | Show the registered destination. |
 | `dr dereg-destination` / `dr dereg-dest` | Forget the destination (run it twice to confirm). |
 | `dr tp-to-destination` / `dr tp-to-dest` | Go to the registered destination. |
-| `dr write-patch [note]` (aliases `patch-write`, `write`) | Append the entry to `Data\DoorRedirect\<name>_DOOR.ini` (the command adds `_DOOR.ini` itself) and reload the rules. Afterwards door and destination are cleared; the patch stays chosen. |
+| `dr write-patch [note]` (aliases `patch-write`, `write`) | Append the entry to `Data\DoorRedirect\<name>_DOOR.ini` (the command adds `_DOOR.ini` itself), with a `; DR-RISK` comment line above it for every risk found at the door (0.10), and reload the rules. Afterwards door and destination are cleared; the patch stays chosen. |
 | `dr cancel` | While waiting for a door (add-door or conflicts): stop waiting. Otherwise (run twice) end the patch: clears patch, door and destination. |
 | `dr reload [<name>\|--<n>--]` | Re-read every rule file, or only the patch file `<name>`. All files are checked first: if any has an error, every error is printed (file, line, reason), the reload is refused and the current rules are kept. A patch file that was loaded before and is gone is reported, and its entries stop being used. It does not change routes NPCs have already planned: use `dr replan`. |
 | `dr replan [all]` | Make the selected NPC (or, with `all`, every loaded NPC except the player and the dead) plan its route again now, so a changed rule is used at once. `dr reload` alone doesn't change a route an NPC already planned; `dr replan` does. |
@@ -325,6 +326,7 @@ notification says so; `dr cancel` stops waiting). It prints:
   (`doorPortals`, else `closedDoors`) that belongs to the door: navmesh, triangle index, whether that index exists, and
   whether the portal's door really is this door. If no portal names it, the nearest portal within 512 units is shown with
   the door it belongs to. A cell that isn't loaded is reported as such;
+- Risks (0.10): what a redirect of this door could break; see "Risky doors" below;
 - DoorRedirect: the entry in use (file and line, or JSON rule), its destination, pending or not, and the planner's view
   (what the hooked far side is, with the same engine navmesh check), or "no rule". For a `Door-Navmesh` entry (0.8): navmesh, triangle, winner,
   and either the triangle's centroid and its cell, or why it isn't known yet (waiting for the cell to load, or the failed check).
@@ -399,6 +401,72 @@ and that has teleport data, its linked door and that door's cell. Only reference
 references, and the cells that are loaded), so a way into an interior from a cell that isn't loaded is not counted;
 the log line `Door map: ...` and the console line say how many doors were seen and how many had no linked door in memory. A
 destination cell that is not loaded and has no known door is not reported as "no door out" (it can't be told).
+
+### Risky doors (0.10)
+
+Redirecting a load door can break whatever expects the player to use the vanilla door: a quest that forces the door into an
+alias, a script on the door, a trigger box beside it, a story-manager node that starts a quest when you enter the interior.
+`dr door-info`, `dr add-door`, `dr write-patch`, `dr check` and `dr refresh-risks` find these. The wiki page
+[Risky doors](https://github.com/cecell/door-redirect/wiki/Risky-doors) explains every rule with examples. Spec: RISK_SPEC.md; research:
+docs/research/risky-doors.md in the repository this was made in.
+
+Twelve rules, each with a severity (high, medium, low) and a name:
+
+| # | Rule | Sev. | Reads |
+|--:|---|---|---|
+| 1 | `alias-forced` | high (medium if the quest is completed) | `ExtraAliasInstanceArray` of the door (aliases holding it now); every quest's reference aliases filled by force (`BGSRefAlias` fill type forced, its reference handle) against the door's handle |
+| 2 | `door-script` | high / medium / low | Papyrus scripts attached to the door reference and to its DOOR base object (the VM's attached-scripts table); the script's own event handlers from its type info (empty and native base-class stubs left out). High: an activation event (OnActivate, OnOpen, OnClose, OnLockStateChanged); medium: any other listed event, or the events can't be read; low: lock-only scripts |
+| 3 | `quest-property` | high (low for `BYOH*` quests) | the object-valued properties (arrays too) of every quest's scripts, compared by Papyrus handle with the door |
+| 4 | `dest-watched-location` | medium | the destination interior cell and its location: story-manager Change Location (`CLOC`) nodes and everything below them, quest conditions, alias conditions, location aliases forced to that location. Locations that are another location's parent (hold-wide) are left out |
+| 5 | `trigger-near` | medium | references of the door's cell with a primitive (trigger box) within 512 units of the door that have a Papyrus script (on the reference or its base); bookshelf, house, music, FX and light scripts are left out |
+| 6 | `arrival-side` | medium | rules 1, 2, 3 and 5 (and 8) for the arrival door (the counterpart); from the vanilla table when its cell isn't loaded |
+| 7 | `jail-wait-marker` | medium | every crime faction's JAIL and WAIT marker against the door |
+| 8 | `linked-ref-user` | low / medium | the door's own linked references, and references of its cell that link to the door; medium if the linked reference has a script or is a trigger |
+| 9 | `package-target` | medium | every package whose location is "near reference" or whose target is "specific reference" against the door (a package that only names the destination cell is noise and not read) |
+| 10 | `state-gated` | low | disabled, enable-state parent, owner, lock (key, level) of the door |
+| 11 | `origin-watched` | medium | like rule 4 for the interior cell the door stands in (the one you leave) |
+| 12 | `location-property` | medium (low for `BYOH*`) | like rule 3 for the destination's and the origin's cell and location |
+
+Script names that don't count are in one table, `src/RiskTables.inc`: benign (`DefaultNoFollowDoorScript`, `defaultNoEnemiesFollowDoorScript`,
+`*NoFollow*`, `defaultBlockActivation`, `defaultBlockFollowerActivation`), lock-only (`CWLockDuringSiegeScript`, `defaultunlockonload`) and trigger noise
+(`PlayerBookShelf*`, `BYOH*`, `*Music*`, `FXCamera*`, `*Light*`).
+
+The heavy reads (quest aliases and conditions, the story manager, quest script properties, crime factions, packages) run once, the first time a
+rule needs them, and are kept; `dr reload` makes them run again. The cost is written to `DoorRedirect.log` (`Risk scans took ... ms`) and
+shown once in `dr door-info`. Rules that read the cell the door stands in (2, 5, 8) need that cell loaded. When it isn't (usually the arrival
+side), they fall back on a table built into the DLL from the vanilla catalogue (the script, trigger and linked-reference signals of the
+vanilla, DLC and Creation Club doors: `src/generated/VanillaDoorSignals.inc`, made by `tools/gen_vanilla_door_signals.py` from the research CSV;
+rerun it and rebuild to regenerate), and the finding ends with `(vanilla catalogue; the cell wasn't loaded)`.
+
+What you see:
+
+- `dr door-info` prints a `Risks:` section (high first), or `DR: Risks: none found (rules 1-12).`, then notes about what could not be checked.
+- `dr add-door` adds `DR: Warning: this door has <n> risk(s) (<h> high). Run 'dr door-info' for details. They will be written into the patch as comments.`
+  when the door has a high or medium risk (low findings are information only).
+- `dr write-patch` writes one comment line per finding between the note and the entry, and one more when the new destination is an interior with
+  no door out (`no-way-out`):
+
+```
+; my note
+; DR-RISK high alias-forced: Skyrim.esm quest 0x00035D5F MQ201, alias "DungeonEscapeTrapDoor" is forced to this door
+; DR-RISK medium package-target: Skyrim.esm package 0x000544FE MQ201PrisonerWaitByTrapDoor has this door as its location or target
+Door = 0x3650E~Skyrim.esm|0x...
+```
+
+  Every parser skips `;` lines. `dr list-entries` shows `(<n> risk comments)` for an entry.
+- `dr check` adds, per active entry whose door has a high or medium risk, `DR: <file> line <n>: door <token>: <h> high / <m> medium risk(s) (see the
+  comments above the entry, or 'dr door-info <token>')`, and `risk comments are out of date: run 'dr refresh-risks <file>'` when the comments in
+  the file differ from what the rules find now (destination-dependent rules and vanilla-table lines aren't compared, because they depend on what is
+  loaded). A door that isn't in memory is summed up from its comments.
+- `dr refresh-risks [<file>] [--<N>--]` (editing) rewrites the `; DR-RISK` lines above the entries (all of the open patch's, or entry N) from
+  today's rules, in one safe write. Other comments, entries, line endings and a BOM stay as they were. Entries whose door isn't in memory are skipped
+  (go near the door and run it again).
+
+Limits: the script and property rules read what the Papyrus VM has attached, so a quest script the game has not instantiated yet is not seen
+(its forced aliases, conditions and the story manager are read from the quest data and don't have this limit); only quest scripts are scanned for
+properties, not scripts on other forms or alias scripts; trigger distance is from the door to the trigger's position, not to the edge of its box
+(CommonLib doesn't describe the primitive's bounds); the destination rules (4, 6, 12) need the arrival door in memory to know the destination;
+dialogue and package conditions that name the destination are noise and not read; a quest condition that names a form list of locations is not read.
 
 ## NPC route planning (0.3)
 
@@ -504,6 +572,7 @@ catalog at build time; no file of skqe's is needed at run time. This made the DL
 
 ## Limits
 
+- Risk checks (0.10) are hints from what is in memory; see "Risky doors" above for what they cannot see.
 - See "Return doors" above: since 0.5 a backwards route through the interior's exit door is dropped when its partner is
   redirected elsewhere, but NPCs from far away do not yet route INTO the interior through your redirected door.
 - A rule for NPCs makes the planner treat the door's far side as the rule's destination. If there is no navmesh

@@ -230,7 +230,7 @@ namespace Session
 			RegisterDoor(a_door, token);
 			auto text = DoorSuccessText(token);
 			g_state.arrivalNotice = text;
-			for (const auto& extra : { EntriesText(a_door->GetFormID()), NearbyText() }) {
+			for (const auto& extra : { EntriesText(a_door->GetFormID()), NearbyText(), Console::RiskWarningText(a_door) }) {
 				if (!extra.empty()) {
 					text += "\n" + extra;
 				}

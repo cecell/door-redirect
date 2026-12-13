@@ -16,6 +16,10 @@ namespace Console
 	// selected door, and by the walk-through capture once the player is back at the spot.
 	std::string DoorInfoText(RE::FormID a_door);
 
+	// 0.10: the warning line `dr add-door` adds after its success text ("DR: Warning: this door has 3 risk(s) (1 high). ..."), empty when the door has
+	// no high or medium risk. Evaluates the risk rules (Risk.h): main thread, the door in memory.
+	std::string RiskWarningText(RE::TESObjectREFR* a_door);
+
 	// End of a player move: completes a waiting `dr tp-door-dest` (fixes z to the floor, checks the spot, or goes back).
 	void FinishTpDoorDest();
 

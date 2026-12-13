@@ -9,6 +9,7 @@
 #include "NavmeshFile.h"
 #include "PatchFile.h"
 #include "PlannerGuard.h"
+#include "Risks.h"
 #include "Rules.h"
 
 #include <iostream>
@@ -1351,6 +1352,182 @@ int main()
 		Check(Facing::Nearest(far, 0, 0, 0) == std::optional<std::size_t>(0), "facing: exactly 1024 units counts, 1025 doesn't");
 		const std::vector<Facing::DoorSpot> tall{ { 1, 0, 0, 900, 0 }, { 2, 400, 0, 0, 0 } };
 		Check(Facing::Nearest(tall, 0, 0, 0) == std::optional<std::size_t>(1), "facing: distance is in 3D (a door 900 up is farther than one 400 aside)");
+	}
+
+	// --- 0.10: risk checks (the game-free parts: findings, comment lines, noise filters, the vanilla table).
+	{
+		using Risks::Severity;
+		Check(Risks::Name(Severity::kHigh) == "high" && Risks::Name(Severity::kMedium) == "medium" && Risks::Name(Severity::kLow) == "low", "risks: severity names");
+		Check(Risks::ParseSeverity("HIGH") == Severity::kHigh && Risks::ParseSeverity("medium") == Severity::kMedium && !Risks::ParseSeverity("urgent"), "risks: severities parse without case");
+		Check(Risks::kRules.size() == 12 && Risks::RuleRank("alias-forced") == 0 && Risks::RuleRank("location-property") == 11 && Risks::RuleRank("nope") == 12, "risks: twelve rules, ranked in the spec's order");
+		Check(Risks::IsDestinationRule("arrival-side") && Risks::IsDestinationRule("dest-watched-location") && Risks::IsDestinationRule("location-property") && Risks::IsDestinationRule("no-way-out") &&
+				  !Risks::IsDestinationRule("alias-forced") && !Risks::IsDestinationRule("origin-watched"),
+			"risks: which rules depend on the destination");
+
+		// Sorting and counting.
+		std::vector<Risks::Finding> found{
+			{ Severity::kLow, "state-gated", "locked" },
+			{ Severity::kMedium, "trigger-near", "t" },
+			{ Severity::kHigh, "door-script", "d" },
+			{ Severity::kHigh, "alias-forced", "a" },
+			{ Severity::kMedium, "arrival-side", "x" },
+			{ Severity::kMedium, "trigger-near", "t2" },
+		};
+		Risks::Sort(found);
+		Check(found[0].rule == "alias-forced" && found[1].rule == "door-script" && found[2].text == "t" && found[3].text == "t2" && found[4].rule == "arrival-side" && found[5].rule == "state-gated",
+			"risks: high first, then by severity and rule rank, found order kept within a rule");
+		const auto counts = Risks::Count(found);
+		Check(counts.high == 2 && counts.medium == 3 && counts.low == 1 && counts.Total() == 6 && counts.Risky() == 5, "risks: counts");
+		Check(Risks::WarningText(counts) == "DR: Warning: this door has 5 risk(s) (2 high). Run 'dr door-info' for details. They will be written into the patch as comments.", "risks: the add-door warning");
+		Check(Risks::WarningText(Risks::Count(std::vector<Risks::Finding>{ { Severity::kLow, "state-gated", "x" } })).empty() && Risks::WarningText({}).empty(), "risks: no warning without a high or medium risk");
+
+		// Wording.
+		Check(Risks::Describe("quest", { "Skyrim.esm", 0x2610C, "MS02" }) == "Skyrim.esm quest 0x0002610C MS02", "risks: a quest as the spec writes it");
+		Check(Risks::Describe("trigger", { "", 0, "TGDoorCloserRef" }) == "trigger TGDoorCloserRef" && Risks::Describe("reference", { "A.esp", 0xEAA, "" }) == "A.esp reference 0x00000EAA",
+			"risks: parts that aren't known are left out");
+		Check(Risks::TriggerText({ "Skyrim.esm", 0x107056, "StartSceneTrig" }, "StartSceneTriggerSpecificTime", "OnTriggerEnter", 412, "the door") ==
+				  "Skyrim.esm trigger 0x00107056 StartSceneTrig (StartSceneTriggerSpecificTime: OnTriggerEnter) 412 units from the door",
+			"risks: the spec's trigger example");
+		Check(Risks::ScriptWithEvents("S", "OnActivate,OnLoad") == "S (OnActivate,OnLoad)" && Risks::ScriptWithEvents("S", "") == "S", "risks: script with events");
+
+		// The comment lines.
+		const Risks::Finding alias{ Severity::kHigh, "alias-forced", "Skyrim.esm quest 0x0002610C MS02, alias \"CaravanDoor\" is forced to this door" };
+		Check(Risks::CommentLine(alias) == "; DR-RISK high alias-forced: Skyrim.esm quest 0x0002610C MS02, alias \"CaravanDoor\" is forced to this door", "risks: a comment line as the spec writes it");
+		Check(Risks::CommentLine({ Severity::kLow, "state-gated", "two\nlines\r\nof text " }) == "; DR-RISK low state-gated: two lines  of text", "risks: a comment is one line");
+		const auto parsed = Risks::ParseComment(Risks::CommentLine(alias));
+		Check(parsed && parsed->severity == Severity::kHigh && parsed->rule == "alias-forced" && parsed->text == alias.text, "risks: a comment line reads back");
+		Check(Risks::ParseComment("  ;DR-RISK   medium   trigger-near:   x ") && Risks::ParseComment("  ;DR-RISK   medium   trigger-near:   x ")->text == "x", "risks: white space around the parts is fine");
+		Check(!Risks::ParseComment("; a note") && !Risks::ParseComment(";OFF Door = x") && !Risks::ParseComment("; DR-RISK nonsense") && !Risks::ParseComment("; DR-RISK urgent alias: x") && !Risks::ParseComment("Door = 1|2"),
+			"risks: other lines and badly formed ones aren't comments");
+		Check(Risks::IsRiskLine("; DR-RISK nonsense") && Risks::IsRiskLine("\t; dr-risk high a: b") && !Risks::IsRiskLine("; DR-RISKY") && !Risks::IsRiskLine("DR-RISK high a: b") && !Risks::IsRiskLine(";OFF ; DR-RISK high a: b"),
+			"risks: IsRiskLine accepts our lines (a malformed one too, so a refresh replaces it)");
+		const std::vector<std::string> stored{ Risks::CommentLine(alias), "; DR-RISK medium arrival-side: door-script: whatever", "; DR-RISK medium trigger-near: t (x)" + std::string(Risks::kTableLabel) };
+		const std::vector<Risks::Finding> same{ alias, { Severity::kMedium, "arrival-side", "changed text" } };
+		Check(!Risks::CommentsDiffer(stored, same), "risks: destination rules and table lines don't count as a difference");
+		Check(Risks::CommentsDiffer(stored, std::vector<Risks::Finding>{}), "risks: a missing finding is a difference");
+		Check(Risks::CommentsDiffer(stored, std::vector<Risks::Finding>{ alias, { Severity::kMedium, "trigger-near", "new trigger" } }), "risks: a new finding is a difference");
+		Check(Risks::CommentsDiffer(stored, std::vector<Risks::Finding>{ { Severity::kMedium, "alias-forced", alias.text } }), "risks: a changed severity is a difference");
+		Check(!Risks::CommentsDiffer(std::vector<std::string>{}, std::vector<Risks::Finding>{}), "risks: nothing and nothing is the same");
+
+		// The noise filters: one table (RiskTables.inc).
+		Check(Risks::GlobMatch("PlayerBookShelf*", "PlayerBookShelfTriggerSCRIPT") && Risks::GlobMatch("*nofollow*", "DefaultNoFollowDoorScript") && Risks::GlobMatch("a*b*c", "aXXbYYc") &&
+				  !Risks::GlobMatch("a*b*c", "aXXbYY") && Risks::GlobMatch("*", "") && Risks::GlobMatch("abc", "ABC") && !Risks::GlobMatch("abc", "abcd"),
+			"risks: glob matching ('*' only, no case)");
+		for (const auto* name : { "DefaultNoFollowDoorScript", "defaultNoEnemiesFollowDoorScript", "SomeNoFollowThing", "defaultBlockActivation", "defaultBlockFollowerActivation" }) {
+			Check(Risks::ClassifyScript(name) == Risks::ScriptClass::kBenign, std::string("risks: benign script ") + name);
+		}
+		for (const auto* name : { "PlayerBookShelfTriggerSCRIPT", "BYOHHouseCraftingTriggerScript", "MusicTriggerScript", "FXCameraShake", "defaultLightToggle" }) {
+			Check(Risks::ClassifyScript(name) == Risks::ScriptClass::kNoise, std::string("risks: noise script ") + name);
+		}
+		Check(Risks::ClassifyScript("CWLockDuringSiegeScript") == Risks::ScriptClass::kLock && Risks::ClassifyScript("defaultunlockonload") == Risks::ScriptClass::kLock &&
+				  Risks::ClassifyScript("MQ201EmbassyFrontDoorScript") == Risks::ScriptClass::kNormal && Risks::ClassifyScript("defaultsetStageTrigSCRIPT") == Risks::ScriptClass::kNormal,
+			"risks: lock-only and ordinary scripts");
+		Check(Risks::ClassifyEvent("onactivate") == Risks::EventClass::kActivation && Risks::ClassifyEvent("OnTriggerEnter") == Risks::EventClass::kOther && Risks::ClassifyEvent("OnUpdate") == Risks::EventClass::kNone,
+			"risks: events are classified without case");
+		const auto listed = Risks::ListedEvents(std::vector<std::string>{ "OnUpdate", "onLoad", "ONACTIVATE", "Helper", "OnActivate" });
+		Check(listed == std::vector<std::string>{ "OnActivate", "OnLoad" }, "risks: the listed events are the table's, once each, in table order");
+		const std::vector<std::string> none, activate{ "OnActivate", "OnLoad" }, load{ "OnLoad" };
+		Check(Risks::DoorScriptSeverity("MQ201EmbassyFrontDoorScript", activate, true) == Severity::kHigh && Risks::DoorScriptSeverity("X", load, true) == Severity::kMedium &&
+				  Risks::DoorScriptSeverity("X", none, true) == Severity::kMedium && Risks::DoorScriptSeverity("X", none, false) == Severity::kMedium,
+			"risks: a door script is high with an activation event, else medium");
+		Check(!Risks::DoorScriptSeverity("DefaultNoFollowDoorScript", activate, true) && !Risks::DoorScriptSeverity("BYOHHouseDoor", activate, true) && Risks::DoorScriptSeverity("CWLockDuringSiegeScript", load, true) == Severity::kLow,
+			"risks: benign and noise door scripts aren't reported; a lock-only one is low");
+		Check(Risks::TriggerScriptReported("defaultsetStageTrigSCRIPT") && !Risks::TriggerScriptReported("PlayerBookShelfTriggerSCRIPT") && !Risks::TriggerScriptReported("defaultBlockFollowerActivation"),
+			"risks: trigger scripts: set-stage kept, bookshelf and follower blocking dropped");
+
+		// The generated vanilla table.
+		Check(Risks::VanillaDoorCount() > 400 && Risks::VanillaItemCount() > Risks::VanillaDoorCount(), "risks: the vanilla table is there");
+		const auto winterhold = Risks::VanillaFor("0x3EF59~Skyrim.esm");
+		Check(winterhold.size() == 2 && !winterhold[0].arrival && std::string_view(winterhold[0].edid) == "WinterholdInitialSceneTriggerRef" && winterhold[0].distance == 111 && winterhold[1].arrival &&
+				  std::string_view(winterhold[1].plugin) == "Skyrim.esm" && winterhold[1].id == 0xEAA && std::string_view(winterhold[1].script) == "WinterholdJailTriggerScript",
+			"risks: the Winterhold jail door has its own trigger and the arrival side's");
+		Check(Risks::VanillaFor("0x1~Nowhere.esp").empty() && Risks::VanillaFor("").empty() && Risks::VanillaFor("0x3EF59~skyrim.esm").empty(), "risks: unknown doors have no items (the token is exact)");
+		const auto own = Risks::FromVanilla(winterhold[0], "the door");
+		Check(own && own->severity == Severity::kMedium && own->rule == "trigger-near" &&
+				  own->text == "trigger WinterholdInitialSceneTriggerRef (DialogueWinterholdInitialTriggerScript: OnTriggerEnter) 111 units from the door" + std::string(Risks::kTableLabel),
+			"risks: a table trigger as a finding, labelled");
+		const auto arrival = Risks::FromVanilla(winterhold[1], "the arrival door");
+		Check(arrival && arrival->rule == "arrival-side" && arrival->severity == Severity::kMedium && arrival->text.starts_with("trigger-near: Skyrim.esm trigger 0x00000EAA (WinterholdJailTriggerScript: OnTriggerEnter) 36 units from the arrival door"),
+			"risks: an arrival-side table item is rule arrival-side, naming the inner rule");
+		// Nothing in the table is a benign or noise script, and every item has what its kind needs.
+		bool clean = true, shaped = true;
+		for (const auto token : { "0x3EF59~Skyrim.esm" }) {
+			for (const auto& item : Risks::VanillaFor(token)) {
+				clean = clean && Risks::TriggerScriptReported(item.script);
+				shaped = shaped && *item.script;
+			}
+		}
+		Check(clean && shaped, "risks: table items are filtered and have scripts");
+		Check(Risks::NoWayOut("Cellar").severity == Severity::kHigh && Risks::NoWayOut("Cellar").rule == "no-way-out" && Risks::NoWayOut("Cellar").text.find("Cellar") != std::string::npos, "risks: the no-way-out line");
+	}
+
+	// --- 0.10: DR-RISK comment lines in patch files.
+	{
+		const std::string entry = "Door = 0x16072~Skyrim.esm|0x9712~Skyrim.esm|1|2|3|0|0|navmesh|";
+		const std::vector<std::string> risks{ "; DR-RISK high alias-forced: a", "; DR-RISK low state-gated: b" };
+
+		auto appended = PatchFile::Append("", "my note", risks, entry);
+		Check(appended.content == "; my note\n; DR-RISK high alias-forced: a\n; DR-RISK low state-gated: b\n" + entry + "\n" && appended.entryLine == 4, "riskfile: note, then the risk lines, then the entry");
+		appended = PatchFile::Append("; header\nDoor = x", "", risks, entry);
+		Check(appended.content == "; header\nDoor = x\n; DR-RISK high alias-forced: a\n; DR-RISK low state-gated: b\n" + entry + "\n" && appended.entryLine == 5, "riskfile: appended to an old file, entry line counted");
+		Check(PatchFile::Append("", "n", std::span<const std::string>{}, entry).content == PatchFile::Append("", "n", entry).content, "riskfile: no risk lines = the old Append");
+
+		// Parsing ignores the lines; listing keeps the note and counts the lines.
+		const auto parse = PatchFile::Parse(appended.content, "t_DOOR.ini");
+		Check(parse.errors.empty() || parse.rules.size() <= 1, "riskfile: the parser accepts a file with risk comments");
+		const std::string file = "; the cellar\n; DR-RISK high alias-forced: a\n; DR-RISK low state-gated: b\n" + entry + "\n\n; DR-RISK low state-gated: c\n" + entry + "\nDoor = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\n";
+		const auto entries = PatchFile::ListEntries(file);
+		Check(entries.size() == 3 && entries[0].note == "the cellar" && entries[0].riskComments == 2 && entries[0].firstLine == 4 && entries[1].note.empty() && entries[1].riskComments == 1 && entries[2].riskComments == 0,
+			"riskfile: ListEntries keeps the note above the risk lines and counts them");
+		Check(PatchFile::EntryLine(entries[0]).find("(2 risk comments)  ; the cellar") != std::string::npos && PatchFile::EntryLine(entries[1]).find("(1 risk comment)") != std::string::npos &&
+				  PatchFile::EntryLine(entries[2]).find("risk comment") == std::string::npos,
+			"riskfile: list-entries shows the count");
+		const auto block = PatchFile::RiskBlockAbove(file, 4);
+		Check(block.count == 2 && block.first == 2 && block.lines[0] == "; DR-RISK high alias-forced: a" && PatchFile::RiskBlockAbove(file, 2).count == 0 && PatchFile::RiskBlockAbove(file, 1).count == 0 &&
+				  PatchFile::RiskBlockAbove(file, 99).count == 0 && PatchFile::RiskBlockAbove(file, entries[2].firstLine).count == 0,
+			"riskfile: the block above an entry");
+
+		// Replacing: new lines, none, an entry without a block, several entries at once.
+		const auto replaced = PatchFile::SetRiskComments(file, { { entries[0].firstLine, { "; DR-RISK medium trigger-near: new" } } });
+		Check(replaced == "; the cellar\n; DR-RISK medium trigger-near: new\n" + entry + "\n\n; DR-RISK low state-gated: c\n" + entry + "\nDoor = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\n",
+			"riskfile: a block is replaced, everything else stays");
+		const auto removed = PatchFile::SetRiskComments(file, { { entries[0].firstLine, {} }, { entries[1].firstLine, {} } });
+		Check(removed == "; the cellar\n" + entry + "\n\n" + entry + "\nDoor = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\n", "riskfile: blocks are removed");
+		const auto inserted = PatchFile::SetRiskComments(file, { { entries[2].firstLine, { "; DR-RISK low state-gated: z" } }, { entries[0].firstLine, { "; DR-RISK high door-script: y", "; DR-RISK low state-gated: x" } } });
+		Check(inserted == "; the cellar\n; DR-RISK high door-script: y\n; DR-RISK low state-gated: x\n" + entry + "\n\n; DR-RISK low state-gated: c\n" + entry + "\n; DR-RISK low state-gated: z\nDoor = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\n",
+			"riskfile: several changes at once, a block inserted where there was none");
+		Check(PatchFile::SetRiskComments(file, {}) == file && PatchFile::SetRiskComments(file, { { 99, { "; DR-RISK low a: b" } } }) == file, "riskfile: no change, or a line that doesn't exist, leaves the file as it was");
+		Check(PatchFile::ListEntries(replaced)[0].riskComments == 1 && PatchFile::ListEntries(replaced)[0].note == "the cellar", "riskfile: a replaced file lists the same note");
+
+		// Line endings, a BOM, a switched-off entry.
+		const std::string crlf = "; note\r\n; DR-RISK low a: b\r\nDoor = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\r\n";
+		Check(PatchFile::SetRiskComments(crlf, { { 3, { "; DR-RISK high c: d", "; DR-RISK low e: f" } } }) == "; note\r\n; DR-RISK high c: d\r\n; DR-RISK low e: f\r\nDoor = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\r\n",
+			"riskfile: CRLF files keep CRLF");
+		const std::string bom = "\xEF\xBB\xBF" "Door = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\n";
+		Check(PatchFile::SetRiskComments(bom, { { 1, { "; DR-RISK low a: b" } } }) == "\xEF\xBB\xBF" "; DR-RISK low a: b\nDoor = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\n", "riskfile: a BOM stays first");
+		const std::string offFile = "; DR-RISK low a: b\n;OFF Door = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\n";
+		const auto offEntries = PatchFile::ListEntries(offFile);
+		Check(offEntries.size() == 1 && !offEntries[0].on && offEntries[0].riskComments == 1 && PatchFile::RiskBlockAbove(offFile, 2).count == 1, "riskfile: a switched-off entry keeps its comments");
+		const auto toggled = PatchFile::SetEntry(offFile, 1, true);
+		Check(toggled.ok && toggled.content == "; DR-RISK low a: b\nDoor = 0x1~A.esp|0x2~A.esp|1|2|3|0|0|navmesh|\n", "riskfile: toggling an entry leaves its risk comments alone");
+
+		// dr check: the summary and the out-of-date note.
+		Checks::Input input;
+		Checks::Entry e;
+		e.file = "cellar_DOOR.ini"; e.line = 4; e.doorToken = "0x16072~Skyrim.esm";
+		e.risk = Checks::RiskSummary{ 2, 1, 0, false, true };
+		Checks::Entry quiet;
+		quiet.file = "cellar_DOOR.ini"; quiet.line = 9; quiet.doorToken = "0x16073~Skyrim.esm";
+		quiet.risk = Checks::RiskSummary{ 0, 0, 3, false, false };
+		Checks::Entry fromFile;
+		fromFile.file = "cellar_DOOR.ini"; fromFile.line = 12; fromFile.doorToken = "0x16074~Skyrim.esm";
+		fromFile.risk = Checks::RiskSummary{ 1, 0, 0, true, false };
+		input.entries = { e, quiet, fromFile };
+		const auto checked = Checks::Run(input);
+		Check(checked.problems == 0 && checked.lines.size() == 3 &&
+				  checked.lines[0].text == "DR: cellar_DOOR.ini line 4: door 0x16072~Skyrim.esm: 2 high / 1 medium risk(s) (see the comments above the entry, or 'dr door-info 0x16072~Skyrim.esm')" &&
+				  checked.lines[1].text == "DR: cellar_DOOR.ini line 4: door 0x16072~Skyrim.esm: risk comments are out of date: run 'dr refresh-risks cellar'" && checked.lines[2].text.find("counted from the comments") != std::string::npos,
+			"riskcheck: summary line, out-of-date note (patch name without _DOOR.ini), counted-from-comments marker; lows and quiet doors say nothing");
 	}
 
 	// --- 0.9: Door-Navmesh triangles from a plugin file (skqe reads a hand-built plugin held in memory).

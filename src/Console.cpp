@@ -4,6 +4,7 @@
 #include "Hooks.h"
 #include "PatchFile.h"
 #include "Placement.h"
+#include "Risk.h"
 #include "Session.h"
 
 #include <shellapi.h>
@@ -210,7 +211,7 @@ namespace Console
 				}
 				Session::RegisterDoor(selected.get(), token);
 				auto text = Session::DoorSuccessText(token);
-				for (const auto& extra : { Session::EntriesText(selected->GetFormID()), Session::NearbyText() }) {
+				for (const auto& extra : { Session::EntriesText(selected->GetFormID()), Session::NearbyText(), RiskWarningText(selected.get()) }) {
 					if (!extra.empty()) {
 						text += "\n" + extra;
 					}
@@ -663,7 +664,22 @@ namespace Console
 					old.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 				}
 			}
-			const auto  appended = PatchFile::Append(old, a_note, entry);
+			// 0.10: what the risk rules find at the door goes in as comments above the entry.
+			Risk::Report riskReport;
+			std::string  riskNote;
+			if (auto* doorRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(s.door->ref); doorRef && doorRef->GetParentCell()) {
+				riskReport = Risk::Evaluate(doorRef);
+				if (!d.world) {
+					if (auto without = Game::InteriorWithoutExit(RE::TESForm::LookupByID<RE::TESObjectCELL>(d.cell))) {
+						riskReport.findings.push_back(Risks::NoWayOut(*without));
+						Risks::Sort(riskReport.findings);
+					}
+				}
+			} else {
+				riskNote = "DR: The door isn't in memory (its cell isn't loaded), so no risk comments were written. Run 'dr refresh-risks' later, near the door.";
+			}
+			const auto  riskLines = Risks::CommentLines(riskReport.findings);
+			const auto  appended = PatchFile::Append(old, a_note, riskLines, entry);
 			std::string error;
 			if (!WriteAtomically(path, appended.content, error)) {
 				Print(std::format("DR: Could not write '{}': {}", path.string(), error));
@@ -672,6 +688,13 @@ namespace Console
 			const auto doorToken = s.door->token;
 			const auto doorRef = s.door->ref;
 			Print(std::format("DR: Patch for door '{}':'{}' appended to patch file: '{}'", Session::PluginOf(doorToken), Session::IdOf(doorToken), s.patch));
+			if (!riskLines.empty()) {
+				const auto counts = Risks::Count(riskReport.findings);
+				Print(std::format("DR: {} risk comment(s) ({} high) were written above the entry ('; DR-RISK ...'). 'dr list-entries' shows them as a count; 'dr refresh-risks' rewrites them.", riskLines.size(), counts.high));
+			}
+			if (!riskNote.empty()) {
+				Print(riskNote);
+			}
 			SKSE::log::info("dr write-patch: {} line {}: {}", fileName, appended.entryLine, entry);
 			s.door.reset();
 			s.dest.reset();
@@ -1077,6 +1100,7 @@ namespace Console
 		void Reload(std::string_view a_tail)
 		{
 			Game::RefreshSettings();  // bEnableEditing and bTrace are read again
+			Risk::Invalidate();       // 0.10: the risk scans are made again on the next use
 			std::string name;
 			if (!a_tail.empty() && !ResolvePatchName(a_tail, name)) {
 				return;
@@ -1272,6 +1296,73 @@ namespace Console
 			Print(s.prompt ? std::format("DR: Prompt for this entry: \"{}\".", *s.prompt) : "DR: Prompt for this entry: automatic (the destination's name).");
 		}
 
+		// dr refresh-risks [<file>] [--<N>--]: the `; DR-RISK` lines above the entries are written again from today's rules.
+		void RefreshRisks(std::string_view a_tail)
+		{
+			const auto  args = PatchFile::ParseEntryArgs(a_tail);
+			std::string name;
+			std::string text;
+			if (!ResolveFile(args.hasFile, args.fileNumber, args.fileName, name, "dr refresh-risks --2--") || !ReadPatch(name, text)) {
+				return;
+			}
+			const auto entries = PatchFile::ListEntries(text);
+			if (args.entry && (*args.entry < 1 || static_cast<std::size_t>(*args.entry) > entries.size())) {
+				Print(std::format("DR: No entry number {} in '{}'. Run 'dr list-entries {}' to list them.", *args.entry, name, name));
+				return;
+			}
+			std::vector<PatchFile::RiskChange> changes;
+			std::size_t                        unchanged = 0, notLoaded = 0, unreadable = 0;
+			for (const auto& entry : entries) {
+				if (args.entry && entry.number != static_cast<std::size_t>(*args.entry)) {
+					continue;
+				}
+				const auto ref = entry.valid ? PatchFile::ParseFormRef(entry.door) : std::nullopt;
+				if (!ref) {
+					++unreadable;
+					continue;
+				}
+				const auto id = Game::ResolveDoor(*ref);
+				auto*      door = id ? RE::TESForm::LookupByID<RE::TESObjectREFR>(id) : nullptr;
+				if (!door || !door->GetParentCell()) {
+					++notLoaded;
+					continue;
+				}
+				auto report = Risk::Evaluate(door);
+				if (!entry.navmesh) {
+					if (const auto dest = PatchFile::ParseFormRef(entry.destination)) {
+						if (auto without = Game::InteriorWithoutExit(*dest)) {
+							report.findings.push_back(Risks::NoWayOut(*without));
+							Risks::Sort(report.findings);
+						}
+					}
+				}
+				auto lines = Risks::CommentLines(report.findings);
+				if (PatchFile::RiskBlockAbove(text, entry.firstLine).lines == lines) {
+					++unchanged;
+				} else {
+					changes.push_back({ entry.firstLine, std::move(lines) });
+				}
+			}
+			if (!changes.empty()) {
+				const auto  path = Game::PatchDir() / (name + std::string(PatchFile::kSuffix));
+				std::string error;
+				if (!WriteAtomically(path, PatchFile::SetRiskComments(text, changes), error)) {
+					Print(std::format("DR: Could not write '{}': {}", path.string(), error));
+					return;
+				}
+				SKSE::log::info("dr refresh-risks: {} entry/entries of {} rewritten", changes.size(), name);
+				Game::LoadRules();  // the entries' line numbers moved
+			}
+			std::string out = std::format("DR: Risk comments in '{}': {} entr{} rewritten, {} already current", name, changes.size(), changes.size() == 1 ? "y" : "ies", unchanged);
+			if (notLoaded) {
+				out += std::format(", {} skipped because the door isn't in memory (go near it and run the command again)", notLoaded);
+			}
+			if (unreadable) {
+				out += std::format(", {} skipped because the entry can't be read ('dr reload' says why)", unreadable);
+			}
+			Print(out + ".");
+		}
+
 		constexpr std::size_t kCheckLinesShown = 40;
 
 		// dr check [<file>]: not an editing command.
@@ -1281,7 +1372,7 @@ namespace Console
 			if (!a_tail.empty() && !ResolvePatchName(a_tail, name)) {
 				return;
 			}
-			const auto report = Game::CheckPatches(name);
+			const auto report = Game::CheckPatches(name, true);
 			if (!report.found) {
 				Print(std::format("DR: Patch file '{}' is not loaded. Run 'dr list-patches' to list patch files, and 'dr reload' if it is new.", name));
 				return;
@@ -1339,7 +1430,7 @@ namespace Console
 			HelpLine{ true, "dr dereg-destination | dereg-dest    forget the destination (run twice)" },
 			HelpLine{ true, "dr tp-to-destination | tp-to-dest    go to the registered destination" },
 			HelpLine{ false, "dr conflicts [<door>]               list the patch files with entries for a door (given, selected, or the next one you use)" },
-			HelpLine{ false, "dr door-info | door [<door>]        what is known about a door: its data, where the game sends you, the navmesh there, its door portals, our entry" },
+			HelpLine{ false, "dr door-info | door [<door>]        what is known about a door: its data, where the game sends you, the navmesh there, its door portals, our entry, its risks (quests, scripts, triggers)" },
 			HelpLine{ false, "dr tp-door-dest | tp-arrival [<door>] [force]   go to where a door drops you (given, selected or the last one you used); back again if unsafe" },
 			HelpLine{ false, "dr whereami | where                 worldspace, cell, position, angles, navmesh triangle and the game's date and time" },
 			HelpLine{ true, "dr open-file <name> | --<n>--         open a patch file in your default editor" },
@@ -1353,7 +1444,9 @@ namespace Console
 			HelpLine{ true, "dr set-facing door-away|door-facing|<degrees>|<letter>|current   the heading of the entry being built: perpendicular to the nearest door at\n"
 			                "                                     the arrival point (away from it / towards it; door-away:<door> names the door), a heading, a compass letter, or yours now" },
 			HelpLine{ true, "dr set-prompt [<text>]              the door prompt's text for the entry being built (no text = automatic: the destination's name; written as prompt:<text>)" },
-			HelpLine{ false, "dr check [<file>]                    check the active entries (or every entry of one patch file) for problems: a last way into an interior removed, no door out, ..." },
+			HelpLine{ false, "dr check [<file>]                    check the active entries (or every entry of one patch file) for problems: a last way into an interior removed, no door out, ...;\n"
+			                 "                                     also sums up each door's risks and says when the '; DR-RISK' comments in the file are out of date" },
+			HelpLine{ true, "dr refresh-risks [<file>] [--<N>--]   write the '; DR-RISK' comments above the entries again from today's rules (default: the open patch; all its entries, or entry N)" },
 			HelpLine{ true, "dr enable-editing                    turn editing on until you quit the game (DoorRedirect.ini is not changed)" },
 			HelpLine{ true, "dr disable-editing                   turn that off again (only if DoorRedirect.ini says bEnableEditing = 0)" },
 			HelpLine{ false, "dr status                            show patch file, door, destination, who, capture armed" },
@@ -1408,6 +1501,7 @@ namespace Console
 			Command{ { "cancel" }, Cancel },  // a waiting capture can always be canceled; ending a patch is editing (checked inside)
 			Command{ { "reload" }, Reload },
 		Command{ { "check" }, CheckPatches },
+		Command{ { "refresh-risks" }, RefreshRisks, true },
 		Command{ { "set-who" }, SetWho, true },
 		Command{ { "set-prompt" }, SetPrompt, true },
 		Command{ { "set-facing" }, SetFacing, true },
@@ -1552,11 +1646,19 @@ namespace Console
 			lines.push_back("DR: DoorRedirect: no rule for this door");
 		}
 
+		// 0.10: what a redirect of this door could break (RISK_SPEC.md).
+		lines.push_back(Risk::Text(Risk::Evaluate(door)));
+
 		std::string text;
 		for (const auto& line : lines) {
 			text += (text.empty() ? "" : "\n") + line;
 		}
 		return text;
+	}
+
+	std::string RiskWarningText(RE::TESObjectREFR* a_door)
+	{
+		return a_door ? Risks::WarningText(Risks::Count(Risk::Evaluate(a_door).findings)) : std::string{};
 	}
 
 	void FinishTpDoorDest()

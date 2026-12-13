@@ -59,6 +59,16 @@ namespace Checks
 		bool operator==(const Grid&) const = default;
 	};
 
+	// 0.10: what the risk rules say about an entry's door (RISK_SPEC.md); set by Game.cpp for `dr check`.
+	struct RiskSummary
+	{
+		std::size_t high{ 0 };
+		std::size_t medium{ 0 };
+		std::size_t low{ 0 };
+		bool        fromComments{ false };  // the door isn't in memory: counted from the entry's `; DR-RISK` comments instead
+		bool        outOfDate{ false };     // the comments in the file differ from what the rules find now
+	};
+
 	struct Entry
 	{
 		std::string   file;
@@ -86,6 +96,8 @@ namespace Checks
 		std::string                facingWord;
 		std::string                facingDoor;
 		bool                       facingDoorKnown{ true };
+		// 0.10 the door's risks (nullopt = not evaluated)
+		std::optional<RiskSummary> risk;
 	};
 
 	struct Input

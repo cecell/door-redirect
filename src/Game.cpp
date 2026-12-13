@@ -1,5 +1,7 @@
 #include "Game.h"
 
+#include "Risk.h"
+
 #include "Crc32.h"
 #include "ExteriorGrid.h"
 #include "Facing.h"
@@ -2107,7 +2109,29 @@ namespace Game
 		g_doorMap = std::move(map);
 	}
 
-	CheckReport CheckPatches(const std::string& a_patch)
+	std::optional<std::string> InteriorWithoutExit(RE::TESObjectCELL* a_cell)
+	{
+		if (!a_cell || !a_cell->IsInteriorCell()) {
+			return std::nullopt;
+		}
+		if (!CurrentDoorMap()) {
+			BuildDoorMap();
+		}
+		const auto map = CurrentDoorMap();
+		if (!map) {
+			return std::nullopt;
+		}
+		const auto doors = DoorsIn(a_cell, *map);
+		return doors && *doors == 0 ? std::optional<std::string>(Label(a_cell)) : std::nullopt;
+	}
+
+	std::optional<std::string> InteriorWithoutExit(const Rules::FormRef& a_destination)
+	{
+		LiveForms live;
+		return InteriorWithoutExit(Resolve<RE::TESObjectCELL>(a_destination, live));
+	}
+
+	CheckReport CheckPatches(const std::string& a_patch, bool a_risks)
 	{
 		CheckReport report;
 		const auto  set = Current();
@@ -2137,6 +2161,7 @@ namespace Game
 		}
 
 		LiveForms live;
+		std::unordered_map<std::string, std::string> fileTexts;  // 0.10: patch file name -> its text, for the risk comments
 		for (const auto& status : set->statuses) {
 			const auto& rule = *status.rule;
 			if (fileMode ? !(rule.ini && EqualsNoCase(rule.file, fileName)) : status.state == Checks::State::kShadowed) {
@@ -2224,6 +2249,35 @@ namespace Game
 						e.positionGrid = Checks::Grid{ *gx, *gy };
 					}
 				}
+			}
+			if (a_risks && rule.ini && e.state == Checks::State::kActive && status.doorId) {
+				auto text = fileTexts.find(rule.file);
+				if (text == fileTexts.end()) {
+					text = fileTexts.emplace(rule.file, ReadText(PatchDir() / rule.file)).first;
+				}
+				const auto          block = PatchFile::RiskBlockAbove(text->second, rule.index);
+				Checks::RiskSummary summary;
+				auto*               door = RE::TESForm::LookupByID<RE::TESObjectREFR>(status.doorId);
+				if (door && door->GetParentCell()) {
+					auto risks = Risk::Evaluate(door);
+					if (e.destInterior && e.destDoors && *e.destDoors == 0) {
+						risks.findings.push_back(Risks::NoWayOut(e.destName));
+						Risks::Sort(risks.findings);
+					}
+					const auto counts = Risks::Count(risks.findings);
+					summary.high = counts.high;
+					summary.medium = counts.medium;
+					summary.outOfDate = Risks::CommentsDiffer(block.lines, risks.findings);
+				} else {
+					// The door isn't in memory: the summary is what the file says.
+					summary.fromComments = true;
+					for (const auto& line : block.lines) {
+						if (const auto comment = Risks::ParseComment(line)) {
+							(comment->severity == Risks::Severity::kHigh ? summary.high : (comment->severity == Risks::Severity::kMedium ? summary.medium : summary.low))++;
+						}
+					}
+				}
+				e.risk = summary;
 			}
 			input.entries.push_back(std::move(e));
 		}

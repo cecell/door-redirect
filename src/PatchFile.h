@@ -75,6 +75,8 @@ namespace PatchFile
 		std::size_t entryLine{ 0 };  // 1-based line number of the entry in content
 	};
 	Appended Append(std::string_view a_old, std::string_view a_note, std::string_view a_entryLine);
+	// 0.10: the same with the entry's `; DR-RISK` comment lines (already formatted, no line ending) between the note and the entry.
+	Appended Append(std::string_view a_old, std::string_view a_note, std::span<const std::string> a_riskLines, std::string_view a_entryLine);
 
 	// The patch name from a console argument: a trailing "_DOOR.ini" or "_DOOR" (any case, repeatedly) is stripped; nullopt if not usable as a file name.
 	std::optional<std::string> NormalizeName(std::string_view a_argument);
@@ -123,7 +125,8 @@ namespace PatchFile
 		bool        valid{ false };        // the fields could be read (door, x, y, z and destination are there; Door-Navmesh: door, navmesh, triangle and winner)
 		std::string door, destination, x, y, z;  // as written
 		std::string conditions;                  // "IS:A.esp, NOT:B.esp" (as written), empty if none
-		std::string note;                        // the comment line directly above the entry, without its ';'
+		std::string note;                        // the comment line directly above the entry (above its DR-RISK lines, if any), without its ';'
+		std::size_t riskComments{ 0 };           // 0.10: the `; DR-RISK` comment lines directly above the entry
 	};
 	std::vector<EntryInfo> ListEntries(std::string_view a_text);
 
@@ -164,6 +167,30 @@ namespace PatchFile
 
 	// "14:05, 17 Last Seed, 4E 201" from the calendar's values (month 0 = Morning Star).
 	std::string FormatGameTime(float a_hour, float a_day, std::uint32_t a_month, std::uint32_t a_year);
+}
+
+// 0.10: the `; DR-RISK <severity> <rule>: <text>` comment lines above an entry (RISK_SPEC.md). The parsers treat them as comments.
+namespace PatchFile
+{
+	// The DR-RISK lines directly above one entry.
+	struct RiskBlock
+	{
+		std::size_t              first{ 0 };  // 1-based line of the block's first line (0 = there are none)
+		std::size_t              count{ 0 };
+		std::vector<std::string> lines;       // trimmed
+	};
+	// a_entryLine: the 1-based line of the entry (EntryInfo::firstLine).
+	RiskBlock RiskBlockAbove(std::string_view a_text, std::size_t a_entryLine);
+
+	// One entry's new comment lines (empty = remove them): a_firstLine is EntryInfo::firstLine.
+	struct RiskChange
+	{
+		std::size_t              firstLine{ 0 };
+		std::vector<std::string> lines;
+	};
+	// Replaces the DR-RISK lines above each listed entry by its new lines (placed directly above the entry, below any note). Everything
+	// else stays as it was: other comments, the entries, line endings (new lines take the entry line's), a BOM.
+	std::string SetRiskComments(std::string_view a_text, std::vector<RiskChange> a_changes);
 }
 
 namespace PatchFile

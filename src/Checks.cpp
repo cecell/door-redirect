@@ -23,6 +23,17 @@ namespace Checks
 			return a_who == Rules::Who::kAll || (a_player ? a_who == Rules::Who::kPlayer : a_who == Rules::Who::kNpcs);
 		}
 
+		// "name_DOOR.ini" -> "name" (the name `dr refresh-risks` takes).
+		std::string PatchName(const std::string& a_file)
+		{
+			constexpr std::string_view suffix = "_DOOR.ini";
+			if (a_file.size() > suffix.size() && std::ranges::equal(std::string_view(a_file).substr(a_file.size() - suffix.size()), suffix,
+												 [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); })) {
+				return a_file.substr(0, a_file.size() - suffix.size());
+			}
+			return a_file;
+		}
+
 		std::string Or(const std::string& a_text, std::string_view a_fallback)
 		{
 			return a_text.empty() ? std::string(a_fallback) : a_text;
@@ -146,6 +157,15 @@ namespace Checks
 					add(Kind::kNote, std::format("DR: {}: names cell {}, but whether its position is in that cell couldn't be checked ({}).", where, e.cellName,
 						e.cellGrid ? "the position isn't usable" : "the cell isn't known yet"));
 				}
+			}
+
+			// (g) 0.10 the risks of the door the entry redirects (one summary line; the findings are 'dr door-info' and the comments in the file)
+			if (e.risk && (e.risk->high || e.risk->medium)) {
+				add(Kind::kNote, std::format("DR: {}: door {}: {} high / {} medium risk(s) (see the comments above the entry, or 'dr door-info {}'){}", where, e.doorToken, e.risk->high,
+					e.risk->medium, e.doorToken, e.risk->fromComments ? " [counted from the comments: the door isn't in memory]" : ""));
+			}
+			if (e.risk && e.risk->outOfDate) {
+				add(Kind::kNote, std::format("DR: {}: door {}: risk comments are out of date: run 'dr refresh-risks {}'", where, e.doorToken, PatchName(e.file)));
 			}
 
 			// (c) the way back still comes out at the door

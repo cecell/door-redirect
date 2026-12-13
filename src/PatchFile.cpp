@@ -1,5 +1,7 @@
 #include "PatchFile.h"
 
+#include "Risks.h"
+
 namespace PatchFile
 {
 	namespace
@@ -635,6 +637,11 @@ namespace PatchFile
 
 	Appended Append(std::string_view a_old, std::string_view a_note, std::string_view a_entryLine)
 	{
+		return Append(a_old, a_note, std::span<const std::string>{}, a_entryLine);
+	}
+
+	Appended Append(std::string_view a_old, std::string_view a_note, std::span<const std::string> a_riskLines, std::string_view a_entryLine)
+	{
 		Appended out;
 		out.content = std::string(a_old);
 		if (!out.content.empty() && out.content.back() != '\n') {
@@ -645,6 +652,12 @@ namespace PatchFile
 		std::ranges::replace_if(note, [](char c) { return c == '\r' || c == '\n'; }, ' ');
 		if (!note.empty()) {
 			out.content += "; " + note + "\n";
+			++lines;
+		}
+		for (const auto& risk : a_riskLines) {
+			std::string text(Trim(risk));
+			std::ranges::replace_if(text, [](char c) { return c == '\r' || c == '\n'; }, ' ');
+			out.content += text + "\n";
 			++lines;
 		}
 		out.entryLine = lines + 1;
@@ -918,23 +931,32 @@ namespace PatchFile
 		std::vector<EntryInfo> entries;
 		const auto             lines = SplitLines(a_text);
 		std::string            note;
+		std::size_t            risks = 0;  // DR-RISK lines directly above (they don't replace the note)
 		for (std::size_t i = 0; i < lines.size(); ++i) {
 			const auto line = Cook(lines[i]);
 			if (line.text.empty()) {
 				note.clear();
+				risks = 0;
 				continue;
 			}
 			if (line.text[0] == ';') {
 				if (!line.off) {
-					note = std::string(Trim(line.text.substr(1)));
+					if (Risks::IsRiskLine(line.text)) {
+						++risks;
+					} else {
+						note = std::string(Trim(line.text.substr(1)));
+						risks = 0;
+					}
 				} else {
 					note.clear();
+					risks = 0;
 				}
 				continue;
 			}
 			const auto eq = line.text.find('=');
 			if (eq == std::string_view::npos || !IsEntryKey(Trim(line.text.substr(0, eq)))) {
 				note.clear();
+				risks = 0;
 				continue;
 			}
 			EntryInfo entry;
@@ -944,7 +966,9 @@ namespace PatchFile
 			entry.conditional = EqualsNoCase(Trim(line.text.substr(0, eq)), "door-conditional");
 			entry.navmesh = EqualsNoCase(Trim(line.text.substr(0, eq)), "door-navmesh");
 			entry.note = std::move(note);
+			entry.riskComments = risks;
 			note.clear();
+			risks = 0;
 
 			std::string content(Trim(line.text.substr(eq + 1)));
 			bool        closed = true;
@@ -1017,10 +1041,72 @@ namespace PatchFile
 		if (!a_entry.conditions.empty()) {
 			text += "  if " + a_entry.conditions;
 		}
+		if (a_entry.riskComments > 0) {
+			text += std::format("  ({} risk comment{})", a_entry.riskComments, a_entry.riskComments == 1 ? "" : "s");
+		}
 		if (!a_entry.note.empty()) {
 			text += "  ; " + a_entry.note;
 		}
 		return text;
+	}
+
+	RiskBlock RiskBlockAbove(std::string_view a_text, std::size_t a_entryLine)
+	{
+		RiskBlock block;
+		const auto lines = SplitLines(a_text);
+		if (a_entryLine < 2 || a_entryLine > lines.size() + 1) {
+			return block;
+		}
+		std::size_t i = a_entryLine - 1;  // 1-based line a_entryLine - 1 is index a_entryLine - 2
+		while (i >= 1 && Risks::IsRiskLine(lines[i - 1])) {
+			block.lines.insert(block.lines.begin(), std::string(Trim(lines[i - 1])));
+			--i;
+		}
+		block.count = block.lines.size();
+		block.first = block.count ? i + 1 : 0;
+		return block;
+	}
+
+	std::string SetRiskComments(std::string_view a_text, std::vector<RiskChange> a_changes)
+	{
+		std::string bom;
+		if (a_text.starts_with("\xEF\xBB\xBF")) {
+			bom = "\xEF\xBB\xBF";
+			a_text.remove_prefix(3);
+		}
+		std::ranges::sort(a_changes, {}, &RiskChange::firstLine);
+		const auto lines = SplitKeepingEnds(a_text);
+		const bool fileIsCrlf = a_text.find("\r\n") != std::string_view::npos;
+		std::string out = bom;
+		std::size_t next = 0;  // the next change to apply
+		// Which lines of the old blocks to drop: [first, first + count) of every change.
+		std::vector<std::pair<std::size_t, std::size_t>> drops;
+		for (const auto& change : a_changes) {
+			const auto block = RiskBlockAbove(a_text, change.firstLine);
+			if (block.count) {
+				drops.emplace_back(block.first, block.first + block.count);
+			}
+		}
+		for (std::size_t i = 0; i < lines.size(); ++i) {
+			const std::size_t number = i + 1;
+			if (std::ranges::any_of(drops, [&](const auto& d) { return number >= d.first && number < d.second; })) {
+				continue;
+			}
+			while (next < a_changes.size() && a_changes[next].firstLine < number) {
+				++next;  // a change for a line that doesn't exist (or was passed): ignored
+			}
+			if (next < a_changes.size() && a_changes[next].firstLine == number) {
+				const auto& line = lines[i];
+				const bool crlf = line.ends_with("\r\n") || (!line.ends_with('\n') && fileIsCrlf);
+				for (const auto& risk : a_changes[next].lines) {
+					out += risk;
+					out += crlf ? "\r\n" : "\n";
+				}
+				++next;
+			}
+			out += lines[i];
+		}
+		return out;
 	}
 
 	Toggled SetEntry(std::string_view a_text, std::size_t a_number, std::optional<bool> a_on)
